@@ -174,7 +174,7 @@ cat > "$WORK/convert.json" <<'EOF'
     "scale": 0.5,
     "block": [6, 6],
     "quality": "fast",
-    "sharp_names": "SDF|tmpro|Font|Cursor|Logo|^qb_prefabPaneDropdownIcon_open_active$|^qb_prefabPaneDropdownIcon_open_normal$|^hxFalloff$|TOON_GRADIENT|^SearchTex$|^gradient_std$",
+    "sharp_names": "SDF|tmpro|Font|Cursor|Logo|control_icon|^qb_prefabPaneDropdownIcon_open_active$|^qb_prefabPaneDropdownIcon_open_normal$|^hxFalloff$|TOON_GRADIENT|^SearchTex$|^gradient_std$",
     "scale_sharp": 1.0,
     "sharp_block": [4, 4]
   }
