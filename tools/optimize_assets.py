@@ -413,8 +413,9 @@ def optimize_forward_mobile(data_dir: str) -> None:
                         changed = True
             elif tname == "SkinnedMeshRenderer":
                 tree = obj.read_typetree()
-                if tree.get("m_Quality") in (0, 4):
-                    tree["m_Quality"] = 2
+                # Set SkinQuality.Auto (0) so QualitySettings.skinWeights controls 1/2/4 bones per tier
+                if tree.get("m_Quality", 0) != 0:
+                    tree["m_Quality"] = 0
                     obj.save_typetree(tree)
                     capped_smr += 1
                     changed = True

@@ -606,6 +606,8 @@ internal static class Program
         var setSoftParticles = mod.ImportReference(qsType.Methods.First(m => m.Name == "set_softParticles"));
         var setMasterTex = mod.ImportReference(qsType.Methods.First(m => m.Name == "set_masterTextureLimit"));
         var setSkinWeights = mod.ImportReference(qsType.Methods.First(m => m.Name == "set_skinWeights" || m.Name == "set_blendWeights"));
+        var timeType = coreAsm.MainModule.GetType("UnityEngine.Time");
+        var setMaxDeltaTime = mod.ImportReference(timeType.Methods.First(m => m.Name == "set_maximumDeltaTime" && m.Parameters.Count == 1));
         var debugType = coreAsm.MainModule.GetType("UnityEngine.Debug");
         var getUnityLogger = mod.ImportReference(debugType.Methods.First(m => m.Name == "get_unityLogger" && m.Parameters.Count == 0));
         var iloggerType = coreAsm.MainModule.GetType("UnityEngine.ILogger");
@@ -701,11 +703,25 @@ internal static class Program
         il.Emit(OpCodes.Call, setMaxLod);
         il.Emit(OpCodes.Ldc_I4_4);
         il.Emit(OpCodes.Call, setParticleRaycast);
-        il.Emit(OpCodes.Ldc_I4_2); // TwoBones on low
-        il.Emit(OpCodes.Call, setSkinWeights);
+        // Low tier: SkinWeights.OneBone (1) halves CPU NEON skinning on _FORESTMOTHER_BOSS (5,345 verts / 139 bones)
+        // and all enemies/spirits; override with DD_SKIN_WEIGHTS=2 if desired.
+        var lblLowSkinOne = il.Create(OpCodes.Ldc_I4_1);
+        var lblLowSkinSet = il.Create(OpCodes.Call, setSkinWeights);
+        il.Emit(OpCodes.Ldstr, "DD_SKIN_WEIGHTS");
+        il.Emit(OpCodes.Call, getEnvRef);
+        il.Emit(OpCodes.Ldstr, "2");
+        il.Emit(OpCodes.Call, strEqRef);
+        il.Emit(OpCodes.Brfalse, lblLowSkinOne);
+        il.Emit(OpCodes.Ldc_I4_2);
+        il.Emit(OpCodes.Br, lblLowSkinSet);
+        il.Append(lblLowSkinOne);
+        il.Append(lblLowSkinSet);
+        // Cap maximumDeltaTime=0.04f on low tier (max 2 FixedUpdate steps/frame; keep authentic 50 Hz fixedDeltaTime=0.02f!)
+        il.Emit(OpCodes.Ldc_R4, 0.04f);
+        il.Emit(OpCodes.Call, setMaxDeltaTime);
         il.Emit(OpCodes.Ldc_I4_2); // All UI/logos/icons/fonts have mipCount=1 -> crisp UI while shrinking 3D world VRAM on 1 GB 4-core low tier
         il.Emit(OpCodes.Call, setMasterTex);
-        il.Emit(OpCodes.Br_S, lblDone);
+        il.Emit(OpCodes.Br, lblDone);
 
         // else if (tier == "med")
         il.Append(lblCheckMed);
@@ -1474,8 +1490,19 @@ internal static class Program
         oil.Emit(OpCodes.Callvirt, getGoRef);
         oil.Emit(OpCodes.Ldstr, "Player");
         oil.Emit(OpCodes.Callvirt, goCompareTagRef);
-        oil.Emit(OpCodes.Brtrue, oAllSmrNext);
-        // On low tier, hide secondary petal SMRs on ForestSpirits (layer 27) and drop remaining spirit SMRs to Bone1
+        var oSmrNonPlayer = oil.Create(OpCodes.Nop);
+        oil.Emit(OpCodes.Brfalse, oSmrNonPlayer);
+        // Keep Player crow at Bone2 (2) for crisp cape/wings even when global skinWeights is OneBone on low tier
+        oil.Emit(OpCodes.Ldloc, oSmr);
+        oil.Emit(OpCodes.Ldc_I4_2); // SkinQuality.Bone2
+        oil.Emit(OpCodes.Callvirt, smrSetQualityRef);
+        oil.Emit(OpCodes.Br, oAllSmrNext);
+        oil.Append(oSmrNonPlayer);
+        // Ensure all non-Player SMRs honor QualitySettings.skinWeights (SkinQuality.Auto = 0)
+        oil.Emit(OpCodes.Ldloc, oSmr);
+        oil.Emit(OpCodes.Ldc_I4_0); // SkinQuality.Auto
+        oil.Emit(OpCodes.Callvirt, smrSetQualityRef);
+        // On low tier, hide secondary petal SMRs on ForestSpirits (layer 27)
         var oSmrKeep = oil.Create(OpCodes.Ldloc, oSmr);
         var oSmrDisable = oil.Create(OpCodes.Ldloc, oSmr);
         oil.Emit(OpCodes.Ldloc, oLowDecor);
@@ -1497,10 +1524,6 @@ internal static class Program
             oil.Emit(OpCodes.Call, strEqRef);
             oil.Emit(OpCodes.Brtrue, oSmrDisable);
         }
-        // Remaining visible ForestSpirit SMRs (Body/BigPetals/face): 1 bone per vertex on low tier
-        oil.Emit(OpCodes.Ldloc, oSmr);
-        oil.Emit(OpCodes.Ldc_I4_1); // SkinQuality.Bone1
-        oil.Emit(OpCodes.Callvirt, smrSetQualityRef);
         oil.Emit(OpCodes.Br, oSmrKeep);
         oil.Append(oSmrDisable);
         oil.Emit(OpCodes.Ldc_I4_0);
@@ -1592,7 +1615,7 @@ internal static class Program
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
         oil.Emit(OpCodes.Brtrue, oMrDisableRend);
 
-        // 75% cull (whole GO so child mushroomTop hides too, never MushroomMedium): Mushroom1*, Mushroom2*
+        // 100% cull (whole GO so child mushroomTop hides too, never MushroomMedium or collider-bearing red magic mushrooms): Mushroom1*, Mushroom2*
         oil.Append(oMrCheckMush);
         oil.Emit(OpCodes.Ldstr, "Mushroom1");
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
@@ -1602,11 +1625,6 @@ internal static class Program
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
         oil.Emit(OpCodes.Brfalse, oMrCheckLeaf);
         oil.Append(oMrCheckMushDo);
-        oil.Emit(OpCodes.Call, objGetInstanceIdRef);
-        oil.Emit(OpCodes.Ldc_I4_3);
-        oil.Emit(OpCodes.And);
-        oil.Emit(OpCodes.Brfalse, oMrNext);
-        oil.Emit(OpCodes.Ldloc, oMr);
         oil.Emit(OpCodes.Ldstr, "Collider");
         oil.Emit(OpCodes.Callvirt, getCompStrRef);
         oil.Emit(OpCodes.Ldnull);
@@ -1714,7 +1732,7 @@ internal static class Program
         oil.Emit(OpCodes.Brfalse, oPsCapMax);
         oil.Emit(OpCodes.Ldloc, oPs);
         oil.Emit(OpCodes.Call, objGetInstanceIdRef);
-        oil.Emit(OpCodes.Ldc_I4_6);
+        oil.Emit(OpCodes.Ldc_I4, 15); // Keep 1/15 VineParticles (4 active on _FORESTMOTHER_BOSS, 1 per vine)
         oil.Emit(OpCodes.Rem_Un);
         oil.Emit(OpCodes.Brfalse, oPsCapMax);
         oil.Emit(OpCodes.Ldloc, oPs);
@@ -1745,7 +1763,8 @@ internal static class Program
         oil.Emit(OpCodes.Blt, oPsBody);
         oil.Append(oAfterPs);
 
-        // Pass C: Disable FinalIK (AILookAtIK & LookAtIK) on Layer 27 (ForestSpirits) + thin 50% of non-interactable spectator ForestSpirits
+        // Pass C: Disable FinalIK (AILookAtIK & LookAtIK) on all non-Player characters/bosses (incl. _FORESTMOTHER_BOSS's 139-bone rig!)
+        // + thin non-interactable spectator ForestSpirits to 25% (~11 cheering wall spirits instead of 44)
         var aiLookType = mod.GetType("AILookAtIK");
         var rmLookType = mod.GetType("RootMotion.FinalIK.LookAtIK");
         foreach (var ikType in new[] { aiLookType, rmLookType }.Where(t => t != null))
@@ -1781,9 +1800,9 @@ internal static class Program
             oil.Emit(OpCodes.Brfalse, oIkNext);
             oil.Emit(OpCodes.Ldloc, oBeh);
             oil.Emit(OpCodes.Callvirt, getGoRef);
-            oil.Emit(OpCodes.Callvirt, goGetLayerRef);
-            oil.Emit(OpCodes.Ldc_I4, 27); // Layer 27 = ForestSpirits
-            oil.Emit(OpCodes.Bne_Un, oIkNext);
+            oil.Emit(OpCodes.Ldstr, "Player");
+            oil.Emit(OpCodes.Callvirt, goCompareTagRef);
+            oil.Emit(OpCodes.Brtrue, oIkNext);
             oil.Emit(OpCodes.Ldloc, oBeh);
             oil.Emit(OpCodes.Ldc_I4_0);
             oil.Emit(OpCodes.Callvirt, behSetEnabledRef);
@@ -1805,6 +1824,7 @@ internal static class Program
         {
             var oFs = new VariableDefinition(fsTypeOpt);
             optScene.Body.Variables.Add(oFs);
+            var oAfterFs = oil.Create(OpCodes.Nop);
             var oFsCond = oil.Create(OpCodes.Ldloc, oI);
             var oFsNext = oil.Create(OpCodes.Ldloc, oI);
             oil.Emit(OpCodes.Ldtoken, fsTypeOpt);
@@ -1812,7 +1832,7 @@ internal static class Program
             oil.Emit(OpCodes.Call, findAllRef);
             oil.Emit(OpCodes.Stloc, oObjArr);
             oil.Emit(OpCodes.Ldloc, oObjArr);
-            oil.Emit(OpCodes.Brfalse, oAfterLowDecor);
+            oil.Emit(OpCodes.Brfalse, oAfterFs);
             oil.Emit(OpCodes.Ldc_I4_0);
             oil.Emit(OpCodes.Stloc, oI);
             oil.Emit(OpCodes.Br, oFsCond);
@@ -1838,9 +1858,9 @@ internal static class Program
             oil.Emit(OpCodes.Brtrue, oFsNext); // keep 100% of interactable spirits
             oil.Emit(OpCodes.Ldloc, oFs);
             oil.Emit(OpCodes.Call, objGetInstanceIdRef);
-            oil.Emit(OpCodes.Ldc_I4_1);
+            oil.Emit(OpCodes.Ldc_I4_3);
             oil.Emit(OpCodes.And);
-            oil.Emit(OpCodes.Brfalse, oFsNext); // keep 50% of spectator wall spirits
+            oil.Emit(OpCodes.Brfalse, oFsNext); // keep 25% of spectator wall spirits (~11 cheering around arena)
             oil.Emit(OpCodes.Ldloc, oFs);
             oil.Emit(OpCodes.Callvirt, getGoRef);
             oil.Emit(OpCodes.Ldc_I4_0);
@@ -1854,6 +1874,160 @@ internal static class Program
             oil.Emit(OpCodes.Ldlen);
             oil.Emit(OpCodes.Conv_I4);
             oil.Emit(OpCodes.Blt, oFsBody);
+            oil.Append(oAfterFs);
+        }
+
+        // Pass D: Switch all non-Player Rigidbodies to CollisionDetectionMode.Discrete (0) on low tier.
+        // Eliminates continuous CCD sweeps across _FORESTMOTHER_BOSS's 65 moving tentacle colliders & 494+ enemies.
+        var rbDef = physAsm.MainModule.GetType("UnityEngine.Rigidbody");
+        var rbRef = mod.ImportReference(rbDef);
+        var rbSetCcdRef = mod.ImportReference(rbDef.Methods.First(m => m.Name == "set_collisionDetectionMode" && m.Parameters.Count == 1));
+        var oRb = new VariableDefinition(rbRef);
+        optScene.Body.Variables.Add(oRb);
+
+        var oAfterRb = oil.Create(OpCodes.Nop);
+        var oRbCond = oil.Create(OpCodes.Ldloc, oI);
+        var oRbNext = oil.Create(OpCodes.Ldloc, oI);
+        oil.Emit(OpCodes.Ldtoken, rbRef);
+        oil.Emit(OpCodes.Call, getTypeFromHandleRef);
+        oil.Emit(OpCodes.Call, findAllRef);
+        oil.Emit(OpCodes.Stloc, oObjArr);
+        oil.Emit(OpCodes.Ldloc, oObjArr);
+        oil.Emit(OpCodes.Brfalse, oAfterRb);
+        oil.Emit(OpCodes.Ldc_I4_0);
+        oil.Emit(OpCodes.Stloc, oI);
+        oil.Emit(OpCodes.Br, oRbCond);
+        var oRbBody = oil.Create(OpCodes.Ldloc, oObjArr);
+        oil.Append(oRbBody);
+        oil.Emit(OpCodes.Ldloc, oI);
+        oil.Emit(OpCodes.Ldelem_Ref);
+        oil.Emit(OpCodes.Isinst, rbRef);
+        oil.Emit(OpCodes.Stloc, oRb);
+        oil.Emit(OpCodes.Ldloc, oRb);
+        oil.Emit(OpCodes.Ldnull);
+        oil.Emit(OpCodes.Call, objEqRef);
+        oil.Emit(OpCodes.Brtrue, oRbNext);
+        oil.Emit(OpCodes.Ldloc, oRb);
+        oil.Emit(OpCodes.Callvirt, getGoRef);
+        oil.Emit(OpCodes.Callvirt, goGetSceneRef);
+        oil.Emit(OpCodes.Stloc, oScene);
+        oil.Emit(OpCodes.Ldloca, oScene);
+        oil.Emit(OpCodes.Call, sceneIsValidRef);
+        oil.Emit(OpCodes.Brfalse, oRbNext);
+        oil.Emit(OpCodes.Ldloc, oRb);
+        oil.Emit(OpCodes.Callvirt, getGoRef);
+        oil.Emit(OpCodes.Ldstr, "Player");
+        oil.Emit(OpCodes.Callvirt, goCompareTagRef);
+        oil.Emit(OpCodes.Brtrue, oRbNext);
+        oil.Emit(OpCodes.Ldloc, oRb);
+        oil.Emit(OpCodes.Ldc_I4_0); // CollisionDetectionMode.Discrete
+        oil.Emit(OpCodes.Callvirt, rbSetCcdRef);
+        oil.Append(oRbNext);
+        oil.Emit(OpCodes.Ldc_I4_1);
+        oil.Emit(OpCodes.Add);
+        oil.Emit(OpCodes.Stloc, oI);
+        oil.Append(oRbCond);
+        oil.Emit(OpCodes.Ldloc, oObjArr);
+        oil.Emit(OpCodes.Ldlen);
+        oil.Emit(OpCodes.Conv_I4);
+        oil.Emit(OpCodes.Blt, oRbBody);
+        oil.Append(oAfterRb);
+
+        // Pass E: Alternate-thin _FORESTMOTHER_BOSS DamageDiversion Vine_* trigger CapsuleColliders (64 -> 32).
+        // Disable odd segments (1,3,5,7,9,11,13,15) and extend even segments' height 2.0 -> 3.7 (1.85x) for gap-free coverage.
+        var ddTypeOpt = mod.GetType("DamageDiversion");
+        var colDef = physAsm.MainModule.GetType("UnityEngine.Collider");
+        var colSetEnabledRef = mod.ImportReference(colDef.Methods.First(m => m.Name == "set_enabled" && m.Parameters.Count == 1));
+        var capDef = physAsm.MainModule.GetType("UnityEngine.CapsuleCollider");
+        var capRef = mod.ImportReference(capDef);
+        var capGetHeightRef = mod.ImportReference(capDef.Methods.First(m => m.Name == "get_height" && m.Parameters.Count == 0));
+        var capSetHeightRef = mod.ImportReference(capDef.Methods.First(m => m.Name == "set_height" && m.Parameters.Count == 1));
+        if (ddTypeOpt != null)
+        {
+            var oDd = new VariableDefinition(ddTypeOpt);
+            var oCap = new VariableDefinition(capRef);
+            optScene.Body.Variables.Add(oDd);
+            optScene.Body.Variables.Add(oCap);
+
+            var oDdCond = oil.Create(OpCodes.Ldloc, oI);
+            var oDdNext = oil.Create(OpCodes.Ldloc, oI);
+            var oDdDisable = oil.Create(OpCodes.Ldloc, oCap);
+            oil.Emit(OpCodes.Ldtoken, ddTypeOpt);
+            oil.Emit(OpCodes.Call, getTypeFromHandleRef);
+            oil.Emit(OpCodes.Call, findAllRef);
+            oil.Emit(OpCodes.Stloc, oObjArr);
+            oil.Emit(OpCodes.Ldloc, oObjArr);
+            oil.Emit(OpCodes.Brfalse, oAfterLowDecor);
+            oil.Emit(OpCodes.Ldc_I4_0);
+            oil.Emit(OpCodes.Stloc, oI);
+            oil.Emit(OpCodes.Br, oDdCond);
+            var oDdBody = oil.Create(OpCodes.Ldloc, oObjArr);
+            oil.Append(oDdBody);
+            oil.Emit(OpCodes.Ldloc, oI);
+            oil.Emit(OpCodes.Ldelem_Ref);
+            oil.Emit(OpCodes.Isinst, ddTypeOpt);
+            oil.Emit(OpCodes.Stloc, oDd);
+            oil.Emit(OpCodes.Ldloc, oDd);
+            oil.Emit(OpCodes.Ldnull);
+            oil.Emit(OpCodes.Call, objEqRef);
+            oil.Emit(OpCodes.Brtrue, oDdNext);
+            oil.Emit(OpCodes.Ldloc, oDd);
+            oil.Emit(OpCodes.Callvirt, getGoRef);
+            oil.Emit(OpCodes.Callvirt, goGetSceneRef);
+            oil.Emit(OpCodes.Stloc, oScene);
+            oil.Emit(OpCodes.Ldloca, oScene);
+            oil.Emit(OpCodes.Call, sceneIsValidRef);
+            oil.Emit(OpCodes.Brfalse, oDdNext);
+            oil.Emit(OpCodes.Ldloc, oDd);
+            oil.Emit(OpCodes.Callvirt, objGetNameRef);
+            oil.Emit(OpCodes.Stloc, oName);
+            oil.Emit(OpCodes.Ldloc, oName);
+            oil.Emit(OpCodes.Brfalse, oDdNext);
+            oil.Emit(OpCodes.Ldloc, oName);
+            oil.Emit(OpCodes.Ldstr, "Vine_");
+            oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+            oil.Emit(OpCodes.Brfalse, oDdNext);
+            oil.Emit(OpCodes.Ldloc, oDd);
+            oil.Emit(OpCodes.Ldstr, "CapsuleCollider");
+            oil.Emit(OpCodes.Callvirt, getCompStrRef);
+            oil.Emit(OpCodes.Isinst, capRef);
+            oil.Emit(OpCodes.Stloc, oCap);
+            oil.Emit(OpCodes.Ldloc, oCap);
+            oil.Emit(OpCodes.Ldnull);
+            oil.Emit(OpCodes.Call, objEqRef);
+            oil.Emit(OpCodes.Brtrue, oDdNext);
+            foreach (string oddTag in new[] { "1_", "3_", "5_", "7_", "9_" })
+            {
+                oil.Emit(OpCodes.Ldloc, oName);
+                oil.Emit(OpCodes.Ldstr, oddTag);
+                oil.Emit(OpCodes.Callvirt, strContainsRef);
+                oil.Emit(OpCodes.Brtrue, oDdDisable);
+            }
+            // Even vine segment (2,4,6,8,10,12,14,16): extend height 2.0 -> 3.7 once
+            oil.Emit(OpCodes.Ldloc, oCap);
+            oil.Emit(OpCodes.Callvirt, capGetHeightRef);
+            oil.Emit(OpCodes.Ldc_R4, 2.5f);
+            oil.Emit(OpCodes.Bge_Un, oDdNext);
+            oil.Emit(OpCodes.Ldloc, oCap);
+            oil.Emit(OpCodes.Ldloc, oCap);
+            oil.Emit(OpCodes.Callvirt, capGetHeightRef);
+            oil.Emit(OpCodes.Ldc_R4, 1.85f);
+            oil.Emit(OpCodes.Mul);
+            oil.Emit(OpCodes.Callvirt, capSetHeightRef);
+            oil.Emit(OpCodes.Br, oDdNext);
+            // Odd vine segment (1,3,5,7,9,11,13,15): disable collider
+            oil.Append(oDdDisable);
+            oil.Emit(OpCodes.Ldc_I4_0);
+            oil.Emit(OpCodes.Callvirt, colSetEnabledRef);
+            oil.Append(oDdNext);
+            oil.Emit(OpCodes.Ldc_I4_1);
+            oil.Emit(OpCodes.Add);
+            oil.Emit(OpCodes.Stloc, oI);
+            oil.Append(oDdCond);
+            oil.Emit(OpCodes.Ldloc, oObjArr);
+            oil.Emit(OpCodes.Ldlen);
+            oil.Emit(OpCodes.Conv_I4);
+            oil.Emit(OpCodes.Blt, oDdBody);
         }
         oil.Append(oAfterLowDecor);
 
@@ -3680,6 +3854,46 @@ internal static class Program
                 modified = true;
                 Console.WriteLine($"[DeathsDoorPatcher] Distance-culled {dcCount} off-screen Update() loops (HookshotPost/DoorSecretGlow/Pulser/Shine/HallCrow)");
             }
+        }
+
+        // 16) Halve ObjectRing.count (12 -> 6) on low tier when DD_FULL_DECOR != 1
+        // (_FORESTMOTHER_BOSS spawns 12 runtime Animator + SMR base leaves via ObjectRing.generate()).
+        var orType = mod.GetType("ObjectRing");
+        var orGen = orType?.Methods.FirstOrDefault(m => m.Name == "generate" && m.HasBody);
+        var orCount = orType?.Fields.FirstOrDefault(f => f.Name == "count");
+        if (orGen != null && orCount != null)
+        {
+            using var msAsm16 = ReadAssembly(Path.Combine(managedDir, "mscorlib.dll"), managedDir);
+            var getEnv16 = mod.ImportReference(msAsm16.MainModule.GetType("System.Environment")
+                .Methods.First(m => m.Name == "GetEnvironmentVariable" && m.Parameters.Count == 1));
+            var strEq16 = mod.ImportReference(msAsm16.MainModule.GetType("System.String")
+                .Methods.First(m => m.Name == "op_Equality" && m.Parameters.Count == 2));
+            WidenShortBranches(orGen.Body);
+            var oil16 = orGen.Body.GetILProcessor();
+            var first16 = orGen.Body.Instructions[0];
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldstr, "DD_TIER"));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Call, getEnv16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldstr, "low"));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Call, strEq16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Brfalse, first16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldstr, "DD_FULL_DECOR"));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Call, getEnv16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldstr, "1"));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Call, strEq16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Brtrue, first16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldarg_0));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldfld, orCount));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldc_I4_6));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ble, first16));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldarg_0));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldarg_0));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldfld, orCount));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Ldc_I4_2));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Div));
+            oil16.InsertBefore(first16, oil16.Create(OpCodes.Stfld, orCount));
+            WidenShortBranches(orGen.Body);
+            modified = true;
+            Console.WriteLine("[DeathsDoorPatcher] Halved ObjectRing.count (12 -> 6) on low tier");
         }
 
         return modified;
