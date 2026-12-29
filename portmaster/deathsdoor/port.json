@@ -1,0 +1,46 @@
+{
+  "version": 4,
+  "name": "deathsdoor.zip",
+  "items": [
+    "Deaths Door.sh",
+    "deathsdoor"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Death's Door",
+    "porter": [
+      "ruslan-k"
+    ],
+    "desc": "Reaping souls of the dead and punching a clock might get monotonous, but it's honest work for a Crow. An isometric action-adventure by Acid Nerve.",
+    "desc_md": null,
+    "inst": "Requires a 64-bit ARM (aarch64) handheld with OpenGL ES 3.0. Supply your converted Death's Door v1.1.5 GOG assets (deathsdoor.apk and wwise/ banks) built via build.sh from your legally owned copy.",
+    "inst_md": null,
+    "genres": [
+      "action",
+      "adventure",
+      "rpg"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": [],
+    "store": [
+      {
+        "name": "GOG",
+        "gameurl": "https://www.gog.com/en/game/deaths_door",
+        "developerurl": "https://www.acidnerve.com/"
+      },
+      {
+        "name": "Steam",
+        "gameurl": "https://store.steampowered.com/app/894020/Deaths_Door/",
+        "developerurl": "https://www.acidnerve.com/"
+      }
+    ],
+    "availability": "full",
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": ""
+  }
+}

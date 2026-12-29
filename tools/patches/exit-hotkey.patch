@@ -1,0 +1,148 @@
+diff --git a/runtime/host/input.c b/runtime/host/input.c
+index 2017ebd..2f482f5 100644
+--- a/runtime/host/input.c
++++ b/runtime/host/input.c
+@@ -41,18 +41,24 @@
+ // for it), an event from a joystick that is not an open pad, a pad that went away, the window losing
+ // or getting the keyboard focus.
+ #include "input.h"
++#include "fbdev.h"
+ #include "frames.h"
++#include "glhooks.h"
++#include "jitwarm.h"
+ #include "osk.h"
+ #include "pointer.h"
+ #include "../jni/unityplayer.h"
+ #include "lockstep.h"
+ 
+ #include <SDL2/SDL.h>
++#include <fcntl.h>
++#include <linux/input.h>
+ #include <stdint.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -71,6 +77,68 @@ static struct pad {
+     int hat_held;               // a release not sent yet: send it at the next poll
+ } pads[MAX_PADS];
+ static int dpad_hold = -1;      // UA_DPAD_HOLD (on unless 0)
++static int exit_hotkey_enabled(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("UA_EXIT_HOTKEY");
++        v = !(e && !strcmp(e, "0"));
++    }
++    return v;
++}
++#define EV_HOTKEY_MAX_FDS 8
++#define EV_KEY_BYTES ((KEY_MAX + 7) / 8)
++#define EV_TEST_BIT(arr, bit) (((arr)[(bit) / 8] >> ((bit) % 8)) & 1)
++static int g_hotkey_fds[EV_HOTKEY_MAX_FDS];
++static int g_hotkey_nfds;
++
++static void exit_hotkey_trigger(const char *src)
++{
++    static int exit_sent;
++    if (exit_sent) return;
++    exit_sent = 1;
++    fprintf(stderr, "[input] exit hotkey (%s): quitting\n", src);
++    glhooks_progcache_flush(300);
++    jitwarm_flush();
++    fbdev_restore();
++    fflush(NULL);
++    _exit(0);
++}
++
++static void evdev_hotkey_init(void)
++{
++    if (!exit_hotkey_enabled()) return;
++    for (int i = 0; i < 16 && g_hotkey_nfds < EV_HOTKEY_MAX_FDS; i++) {
++        char path[32];
++        snprintf(path, sizeof path, "/dev/input/event%d", i);
++        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) continue;
++        unsigned char kbits[EV_KEY_BYTES];
++        memset(kbits, 0, sizeof kbits);
++        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof kbits), kbits) >= 0 &&
++            EV_TEST_BIT(kbits, BTN_START) &&
++            (EV_TEST_BIT(kbits, BTN_SELECT) || EV_TEST_BIT(kbits, BTN_MODE))) {
++            g_hotkey_fds[g_hotkey_nfds++] = fd;
++            fprintf(stderr, "[input] evdev exit hotkey watching %s\n", path);
++        } else {
++            close(fd);
++        }
++    }
++}
++
++static void evdev_hotkey_poll(void)
++{
++    if (!g_hotkey_nfds || !exit_hotkey_enabled()) return;
++    unsigned char kbits[EV_KEY_BYTES];
++    for (int i = 0; i < g_hotkey_nfds; i++) {
++        memset(kbits, 0, sizeof kbits);
++        if (ioctl(g_hotkey_fds[i], EVIOCGKEY(sizeof kbits), kbits) >= 0 &&
++            EV_TEST_BIT(kbits, BTN_START) &&
++            (EV_TEST_BIT(kbits, BTN_SELECT) || EV_TEST_BIT(kbits, BTN_MODE))) {
++            exit_hotkey_trigger("evdev START+SELECT/GUIDE");
++        }
++    }
++}
+ static unsigned long main_frames;   // nativeRenders done (input_main_frame, UnityMain; read here on the UI thread)
+ void input_main_frame(void) { __atomic_add_fetch(&main_frames, 1, __ATOMIC_RELEASE); }
+ 
+@@ -303,6 +380,7 @@ int input_init(int width, int height)
+         }
+     }
+     if (!pads_found) fprintf(stderr, "[input] no gamepad\n");
++    evdev_hotkey_init();
+     if (!pads_found && getenv("UA_VIRTUAL_PAD") && !strcmp(getenv("UA_VIRTUAL_PAD"), "1")) scripted_pad();
+     pointer_init(width, height, &next_id);
+     osk_init(width, height);
+@@ -435,6 +513,10 @@ static void *live_poll(void *arg)
+ }
+ void input_set_root(const char *root)
+ {
++    const char *req = getenv("UA_INPUT_REQ");
++    if (!getenv("UA_INPUT_SCRIPT") && !getenv("UA_INPUT_MONKEY") && !getenv("UA_VIRTUAL_PAD") &&
++        !(req && strcmp(req, "0")))
++        return;
+     snprintf(g_live, sizeof g_live, "%s/input.req", root);
+     pthread_t t; if (pthread_create(&t, NULL, live_poll, NULL) == 0) pthread_detach(t);
+ }
+@@ -771,6 +853,20 @@ void input_poll(void)
+             pressed();
+             p = pad_of(e.cbutton.which);
+             if (!p) stranger(e.cbutton.which);
++            if (down && exit_hotkey_enabled() && p && p->gc)
++            {
++                int has_start = (e.cbutton.button == SDL_CONTROLLER_BUTTON_START) ||
++                                SDL_GameControllerGetButton(p->gc, SDL_CONTROLLER_BUTTON_START);
++                int has_mod = (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) ||
++                              (e.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) ||
++                              SDL_GameControllerGetButton(p->gc, SDL_CONTROLLER_BUTTON_BACK) ||
++                              SDL_GameControllerGetButton(p->gc, SDL_CONTROLLER_BUTTON_GUIDE);
++                if (has_start && has_mod)
++                {
++                    exit_hotkey_trigger("SDL START+SELECT/GUIDE");
++                    break;
++                }
++            }
+             if (started && p)
+             {
+                 if (!key) moved[p - pads] = 1;        // d-pad -> hat axes
+@@ -813,8 +909,9 @@ void input_poll(void)
+             break;
+         }
+     }
++    evdev_hotkey_poll();
+     for (int i = 0; i < MAX_PADS; i++) if ((moved[i] || pads[i].hat_held) && (pads[i].gc || pads[i].virt)) send_axes(&pads[i]);
+     live_input();                       // (input.req, read by live_poll's thread)
+     if (next_press < nscript || g_monkey) script_run();
+     // the soft keyboard opened or closed (the game sees a centred pad while it is open), or the
+     // d-pad changed roles (UA_DPAD_SWAP): the pads' axes again

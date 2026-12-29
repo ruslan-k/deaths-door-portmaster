@@ -1,0 +1,103 @@
+# Death's Door — ARM64 PortMaster Port
+
+Native 64-bit ARM (`aarch64`) Linux PortMaster packaging and runtime patcher for **Death's Door** (GOG Windows `v1.1.5 / 50052`, Unity `2019.4.29f1` Mono `.NET 4.x`, Wwise `2019.2` `v135`), built on [`wild1walker/portmaster-unity`](https://github.com/wild1walker/portmaster-unity).
+
+> **No game data is included in this repository.** Supply your own legally purchased GOG Windows installer (`setup_deaths_door_1.1.5_(50052).exe`) or extracted game directory to build the PortMaster package locally.
+
+## Screenshots
+
+| Anbernic RG Vita PRO (`1920×1080`) | TrimUI Smart Pro S (`1280×720`) |
+| --- | --- |
+| ![RG Vita PRO](docs/screenshots/rgvitapro.png) | ![TrimUI Smart Pro S](docs/screenshots/tsps.png) |
+
+| R36S (`640×480` 4:3) | Anbernic H700 (`640×480` 4:3) |
+| --- | --- |
+| ![R36S](docs/screenshots/r36s.png) | ![H700](docs/screenshots/h700.png) |
+
+## Technical Overview
+
+- **Runtime:** Official Unity `2019.4.29f1` ARM64 Android IL2CPP player paired with cross-compiled ARM64 `unity-2019.4-mbe` Mono (`libmonobdwgc-2.0.so`, `glibc 2.31` ABI) + Boehm GC thread-exit fix (`thread-exit-2019.4.patch`).
+- **Audio (Wwise `2019.2` / bank version `135`):** `wwise-v135-v145.patch` enables `pmu wwise` conversion of `Init.bnk` + `Player.bnk` + 206 `.wem` files into `Player.uaww.pak` (`221.4 MB`, `2,130/2,130` Vorbis streams verified, `0` media errors).
+- **Shaders & Color Space:** `263/269` DX11 shaders translated to OpenGL ES `3.00` (`0` runtime shader errors), `20` shaders Y-flip patched (`158` replacements in `tools/audit_gles3_assets.py`, including `Post Process Mark/Fog`), and Unity Linear color space (`m_ActiveColorSpace=1`) presented via native Wayland sRGB or KMSDRM `GL_SRGB8_ALPHA8` offscreen FBO + exact OETF shader (`srgb-present.patch`).
+- **Textures & Assets:** `670` textures compressed `1,468 MB → 217 MB` (`0.5×` ASTC `6×6`; `1.0×` ASTC `4×4` for SDF fonts, LUTs, and 1D toon ramps). `optimize_assets.py` enforces the mobile **Forward `LOD-150` `BRDF3` pipeline** (`--forward-mobile`, replacing 4-MRT `DeferredShading`), disables boot `HBAO`, caps `SkinnedMeshRenderer` quality to `2` bones (`14,741` SMRs), enforces 32-bit `R11G11B10` HDR, disables `Physics.autoSyncTransforms` (`4` solver iterations) and sets `Maximum Allowed Timestep = 0.05s`, strips `168.8 MB` of unused CPU `m_IsReadable` copies (`29` textures / `4,498` static meshes), shrinks the persistent `UI3D` `RenderTexture` (`1280×720 → 640×360`), disables offline Unity Analytics (`net_call_attempts: 0`), and emits `ScriptingAssemblies.json` (`UA_MONO64_ASSEMBLIES=scripting`).
+- **Managed Patches (`tools/DeathsDoorPatcher`):**
+  - Stubs `16` GOG Galaxy methods, adds `22` Wwise SWIG `CopyTo()` null-guards, neutralizes `Screen.SetResolution()`, silences `Buttons.DebugLogging()`, releases duplicate `_PLAYER` CJK SDF atlases and visual mesh CPU copies (`UploadMeshData(true)`) on scene settle, fixes `InControl.dll` Android triggers (`Analog 6/7`), and disables `UnityKeyboardProvider`.
+  - **Forward lighting batching & present pipelining:** `DDPortRuntime.ApplyTier()` sets `GraphicsDeviceSettings.waitForPresentSyncPoint = EndFrame`, `pixelLightCount = 0` (`low`) / `1` (`med`) / `2` (`high`), forces `Directional` lights to `ForcePixel` and `Point`/`Spot` lights to `ForceVertex` (`VERTEXLIGHT_ON` `Shade4PointLights`) on `low` tier (eliminating `FORWARDADD` draw doubling), and injects on-demand `FogRenderer.GetCameraFlags()` + direct `depthTextureMode =` assignment in `PostProcessLayer.SetLegacyCameraFlags()`.
+  - **Post-processing & Switch culling:** Throttles `ColorGradingRenderer.RenderHDRPipeline2D()` LUT baking and `GetCurveTexture().Apply()` to every 8th frame (dropping FBO switches to `5.1`), disables `Bloom`/`Grain` on `low`/`med` (fast Bloom diffusion cap `≤ 3.0` on `high`), and enables Acid Nerve's built-in Switch/low-end culling (`2,138` `HardwareDisabler`, `680` `HardwareLight`, `DynamicBone` `30 Hz` + distant disable).
+  - **CPU & frustum-culling fixes (`UnityMain`):** Normalizes `SkinnedMeshFixer.fixMeshesBounds()` by `rootBone.lossyScale` (fixing Blender's `100×–254×` rig scale inflating world AABBs to `2–5 km` across `2,132` bones in `lvl_HallOfDoors` — cutting draw calls `230 → 109` and nearly doubling R36S FPS), enables `AnimatorCullingMode.CullCompletely` & `updateWhenOffscreen = false` on non-player rigs, disables unused `GraphicRaycaster`s, idle-disables hidden `ButtonPrompt` + `Canvas` pairs, `LocTextTMP` (preserving `private bool done` serialization layout with `ResetForPort()`), `LanguageFontSize`, `NPCSpeechBubble`, `UIFlash`, unfocused `UIButton`/`UIAction`, `ButtonPromptArea`, `NPCCharacter`, and `LookAtIK`, and throttles/distance-culls `GroundSensor`, `LightDistanceControl`, `PointOfInterest`, `LevelChunk`, `ForestSpirit`, `SineFloat`, `HookshotPost`, `DoorSecretGlow`, `Pulser`, `Shine`, and `HallCrow`.
+- **Runtime Tuning (`port.env`):** Enables `UA_GL_DSCLEAR=1`, `UA_GL_DSINVAL=1`, `UA_JIT_WARM=1`, and `-job-worker-count 2` on `low`/`med` tiers.
+- **Fast Clean Exit & Input Polling (`exit-hotkey.patch`):** `UA_EXIT_HOTKEY` handles `START+(SELECT|GUIDE)` via both SDL GameController and direct Linux `/dev/input/event*` `EVIOCGKEY` polling (immune to mismatched CRC16 `GO-Super Gamepad` mappings), flushes caches and restores fbdev before `_exit(0)`, and gates `input.req` polling (`enoent_spam: []`).
+
+## Build Instructions
+
+Prerequisites: Linux host with `.NET 8 SDK`, `Cargo`/`Rust`, `Docker` (for ARM64 `ua_host` and Mono cross-builds if not prebuilt), `innoextract`, and Python 3 with `UnityPy` and `lz4`.
+
+```bash
+./build.sh --game "/path/to/setup_deaths_door_1.1.5_(50052).exe"
+```
+
+You can also point `--game` at an already-extracted `DeathsDoor` directory, override the output folder with `--out <dir>`, pass prebuilt ARM64 runtimes with `--prebuilt <dir>`, or reuse an existing `portmaster-unity` checkout with `--pmunity <dir>`.
+
+Copy `out/portmaster/Deaths Door.sh` and `out/portmaster/deathsdoor/` to your handheld's `ports/` directory.
+
+## Verified QA Metrics (`portmaster-bench`)
+
+Tested sequentially in headless QEMU + VirGL with `PM_MALI_STRICT=1` across all 4 calibrated CFW profiles (`lvl_HallOfDoors`, v4 optimization pass).
+
+| Metric | RG Vita PRO (`rgvitapro-rocknix`) | TrimUI Smart Pro S (`tsps-spruce`) |
+| --- | --- | --- |
+| Display / Backend | `1920×1080` Wayland sRGB | `1280×720` KMSDRM + sRGB FBO |
+| Tier / Render | `high`, `960×540` (Bloom + Med shadows) | `med`, `854×480` (Bloom/shadows off) |
+| Gameplay FPS (v1 → v4) | `13.9` → `18.6` VM (`33.5–39.2` est. HW) | `10.7–13.8` → `15.8–19.6` VM (`18.6–23.1` est. JIT) |
+| Draws / FBO Switches | `461.1` draws / `7.1` FBO (was `21.0`) | `286.1–292.4` draws / `5.1` FBO (was `16.0`) |
+| Textures / UMA | `76.3 MB` tex / `172.7 MB` (peak `207.3 MB`) | `28.3 MB` tex / `111.3–116.6 MB` (peak `126.9 MB`) |
+| HW Free RAM Est. | `2,449.7 MB` (`uma_oom_risk: false`) | `240.1–248.8 MB` (`uma_oom_risk: false`) |
+| Errors / Exit | `0` shader/net/ENOENT, `hotkey_exit_ok: true` | `0` shader/net/ENOENT, `hotkey_exit_ok: true` |
+
+| Metric | R36S (`r36s-archr`) | Anbernic H700 (`h700-muos`) |
+| --- | --- | --- |
+| Display / Backend | `640×480` 4:3 KMSDRM | `640×480` 4:3 KMSDRM |
+| Tier / Render | `low`, `480×360` (Bloom/shadows off) | `low`, `480×360` (Bloom/shadows off) |
+| Title FPS (v4) | `30.8–33.9` avg / `38.8` max (`5.1` FBO) | — |
+| Gameplay FPS (v1 → v4) | `15.9` → `33.6` avg / `38.6` max (`34.3` est. JIT; `35.7` east bridge) | `15.8` → `30.5` avg / `40.6` max (`33.6–37.5` est. HW) |
+| Draws / FBO Switches | `68.1–109.1` draws / `5.1` FBO (was `16.0`) | `140.1` draws / `5.1` FBO (was `16.0`) |
+| Textures / UMA | `21.7 MB` tex / `103.7–104.3 MB` (peak `132.8 MB`) | `21.7 MB` tex / `104.4 MB` (peak `119.4 MB`) |
+| HW Free RAM Est. | `222.2–223.2 MB` (`zram_thrash_risk: false` steady) | `153.6 MB` (`0 MB` ZRAM, `0` OOM kills) |
+| Errors / Exit | `0` shader/net/ENOENT, `evdev` `hotkey_exit_ok: true` | `0` shader/net/ENOENT, `GUIDE+START` `hotkey_exit_ok: true` |
+
+### Known Limitations & Performance Notes
+
+- **TrimUI Smart Pro S (`med` tier):** `tsps-spruce` currently runs `med` tier with `pixelLightCount=1` and `854×480` render, giving `15.8–19.6` VM (`18.6–23.1` est. HW JIT, `286–292` draws) vs `30+ FPS` on `low` tier (`r36s`/`h700`). Setting `DD_TIER=low` in `port.env` switches `tsps` to `ForceVertex` point/spot lighting if higher FPS is preferred over per-pixel point lights.
+- **ZRAM bursts on scene transitions:** On 1 GB ZRAM profiles (`r36s-archr`, `tsps-spruce`), brief paging spikes occur during initial `lvl_HallOfDoors` load/cutscene unpause (`zram_used_mb` up to `~399 MB`) and settle cleanly to `zram_thrash_risk: false` in gameplay (`6.8 pages/s` steady on R36S). `h700-muos` (`0 MB` ZRAM) runs with `0` OOM kills.
+- **Tutorial prompt glyph:** On 4:3 (`r36s`/`h700`), the stick icon left of `"TO MOVE"` is slightly clipped at the edge; on Xbox-named `tsps`, the glyph may be omitted next to `"TO MOVE"`. Gameplay controls work normally.
+- **KMSDRM TBDR / shader warmup:** First entry into new rooms compiles GLES programs once (cached persistently in `ua_progcache` for subsequent launches).
+
+## Controls
+
+| Action | Button |
+| --- | --- |
+| Move (or D-Pad via `UA_DPAD_STICK=auto`) | Left Stick / D-Pad |
+| Melee Attack (Light / Heavy) | `X` / `R2` |
+| Roll / Dodge & Confirm | `A` |
+| Interact / Advance Dialogue | `A` (Xbox) / `B` (Nintendo) |
+| Aim & Fire Ranged Bow / Magic | Hold `L2` + Left Stick |
+| Exit Port Cleanly | `SELECT + START` (or `GUIDE + START`) |
+
+## Runtime Overrides (`deathsdoor/port.env`)
+
+`port.env` detects available RAM and CPU architecture (`CPU part` `0xd03`/`0xd04` vs `0xd05`+) automatically. Override any setting before launch or inside `deathsdoor/port.env`:
+
+| Variable | Effect |
+| --- | --- |
+| `DD_TIER` | `low`, `med`, or `high` graphics/memory preset |
+| `UA_RENDER_SIZE` | Internal render size (e.g. `480x360`, `854x480`, `960x540`) |
+| `DD_PIXEL_LIGHTS` | `1` re-enables per-pixel point/spot lights on `low` tier |
+| `DD_SHADOWS` | `1` enables HardOnly shadows on `low`/`med` |
+| `DD_BLOOM` | `1` enables fast Bloom on `low`/`med`; `0` disables on `high` |
+| `DD_PRESENT_SYNC` | `begin` reverts `EndFrame` present pipelining to `BeginFrame` |
+| `UA_FRAME_LOCK` | Optional FPS cap (defaults to `45` on `high` tier) |
+| `UA_EXIT_HOTKEY` | `0` disables built-in `START+(SELECT|GUIDE)` fast exit |
+
+## License
+
+Port packaging scripts, patches, and `DeathsDoorPatcher` are licensed under the MIT License (see [LICENSE](LICENSE)). Death's Door is © Acid Nerve / Devolver Digital.

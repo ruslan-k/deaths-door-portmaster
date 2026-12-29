@@ -1,0 +1,17 @@
+work/
+out/
+.mono64/
+prebuilt/
+vendor/
+*.apk
+*.obb
+*.zip
+*.bnk
+*.wem
+*.uaww.json
+*.uaww.pak
+*.exe
+__pycache__/
+*.pyc
+bin/
+obj/

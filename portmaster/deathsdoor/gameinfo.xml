@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Deaths Door.sh</path>
+    <name>Death's Door</name>
+    <desc>Reaping souls of the dead and punching a clock might get monotonous, but it is honest work for a Crow. An isometric action-adventure by Acid Nerve.</desc>
+    <releasedate>20210720T000000</releasedate>
+    <developer>Acid Nerve</developer>
+    <publisher>Devolver Digital</publisher>
+    <genre>Action, Adventure, RPG</genre>
+    <image>./deathsdoor/cover.png</image>
+  </game>
+</gameList>
