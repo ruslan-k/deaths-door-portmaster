@@ -84,8 +84,36 @@ def patch_globalgamemanagers(
             if tree.get("m_DefaultSolverIterations", 0) > 4:
                 tree["m_DefaultSolverIterations"] = 4
                 mod = True
+            if "m_ReuseCollisionCallbacks" in tree and not tree.get("m_ReuseCollisionCallbacks"):
+                tree["m_ReuseCollisionCallbacks"] = True
+                mod = True
+            # Layer 18 (Tentacle) exists exclusively on level25 ForestMother Vine_* trigger colliders
+            # (DamageDiversion.OnTriggerEnter only tests CompareTag("Player")). Keep collisions with
+            # Layer 0 (Default/Player), Layer 11 (PlayerBullets), and Layer 21 (Hookshot), and clear
+            # Layer 8 (World) etc. so animated vine capsules never run BV4 mesh overlaps against the arena!
+            mat = tree.get("m_LayerCollisionMatrix")
+            if isinstance(mat, list) and len(mat) >= 32:
+                keep_l18 = (1 << 0) | (1 << 11) | (1 << 21)
+                new_m18 = mat[18] & keep_l18
+                l18_changed = (mat[18] != new_m18)
+                mat[18] = new_m18
+                for j in range(32):
+                    if j == 18:
+                        continue
+                    want_bit = (new_m18 >> j) & 1
+                    cur_bit = (mat[j] >> 18) & 1
+                    if cur_bit != want_bit:
+                        if want_bit:
+                            mat[j] |= (1 << 18)
+                        else:
+                            mat[j] &= ~(1 << 18)
+                        l18_changed = True
+                if l18_changed:
+                    tree["m_LayerCollisionMatrix"] = mat
+                    print(f"[optimize_assets] PhysicsManager: pruned Layer 18 (Tentacle) collision matrix -> {hex(new_m18)} (Default|PlayerBullets|Hookshot only)")
+                    mod = True
             if mod:
-                print("[optimize_assets] PhysicsManager: m_AutoSyncTransforms=False, m_DefaultSolverIterations=4")
+                print("[optimize_assets] PhysicsManager: m_AutoSyncTransforms=False, m_DefaultSolverIterations=4, m_ReuseCollisionCallbacks=True")
                 obj.save_typetree(tree)
                 changed = True
         elif forward_mobile and tname == "TimeManager":

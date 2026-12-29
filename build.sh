@@ -212,6 +212,9 @@ echo "==> Auditing & fixing D3D11->GLES3 shader Y-flips..."
 echo "==> Batching static walls/trees/props into GPU-only spatial chunks..."
 "$PYTHON" "$ROOT/tools/batch_static_meshes.py" "$WORK/staged_data"
 
+echo "==> Pruning unused skinned bones & merging boss same-material SMRs..."
+"$PYTHON" "$ROOT/tools/optimize_skinned_meshes.py" "$WORK/staged_data"
+
 echo "==> Optimizing globalgamemanagers (R11G11B10 HDR, stack traces, quality baseline)..."
 "$PYTHON" "$ROOT/tools/optimize_assets.py" \
   --hdr32 --no-warn-stacktrace --native-res --quality --no-analytics --strip-readable --scripting-json --shrink-rt --forward-mobile \

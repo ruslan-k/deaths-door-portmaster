@@ -626,16 +626,36 @@ internal static class Program
             TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
             objType);
 
+        // Cached static flag so per-frame callers (GroundSensor, CookieGenerator, etc.) never P/Invoke getenv()
+        var isHighCacheField = new FieldDefinition(
+            "_isHighCache",
+            FieldAttributes.Private | FieldAttributes.Static,
+            mod.TypeSystem.Int32); // 0 = uninit, 1 = false, 2 = true
+        rtType.Fields.Add(isHighCacheField);
+
         // bool IsHighTier()
         var isHigh = new MethodDefinition(
             "IsHighTier",
             MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
             mod.TypeSystem.Boolean);
         var hil = isHigh.Body.GetILProcessor();
+        var lblHighCached = hil.Create(OpCodes.Ldsfld, isHighCacheField);
+        var lblHighFalse = hil.Create(OpCodes.Ldc_I4_1);
+        var lblHighStore = hil.Create(OpCodes.Stsfld, isHighCacheField);
+        hil.Emit(OpCodes.Ldsfld, isHighCacheField);
+        hil.Emit(OpCodes.Brtrue_S, lblHighCached);
         hil.Emit(OpCodes.Ldstr, "DD_TIER");
         hil.Emit(OpCodes.Call, getEnvRef);
         hil.Emit(OpCodes.Ldstr, "high");
         hil.Emit(OpCodes.Call, strEqRef);
+        hil.Emit(OpCodes.Brfalse_S, lblHighFalse);
+        hil.Emit(OpCodes.Ldc_I4_2);
+        hil.Emit(OpCodes.Br_S, lblHighStore);
+        hil.Append(lblHighFalse);
+        hil.Append(lblHighStore);
+        hil.Append(lblHighCached);
+        hil.Emit(OpCodes.Ldc_I4_2);
+        hil.Emit(OpCodes.Ceq);
         hil.Emit(OpCodes.Ret);
         rtType.Methods.Add(isHigh);
 
@@ -1073,6 +1093,7 @@ internal static class Program
         var getAllCamsRef = mod.ImportReference(camDef.Methods.First(m => m.Name == "get_allCameras" && m.Parameters.Count == 0));
         var setRenderPathRef = mod.ImportReference(camDef.Methods.First(m => m.Name == "set_renderingPath" && m.Parameters.Count == 1));
         var setCamMsaaRef = mod.ImportReference(camDef.Methods.First(m => m.Name == "set_allowMSAA" && m.Parameters.Count == 1));
+        var setCamEventMaskRef = mod.ImportReference(camDef.Methods.First(m => m.Name == "set_eventMask" && m.Parameters.Count == 1));
         var lightDef = coreAsm.MainModule.GetType("UnityEngine.Light");
         var lightRef = mod.ImportReference(lightDef);
         var lightGetTypeRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "get_type" && m.Parameters.Count == 0));
@@ -1143,6 +1164,9 @@ internal static class Program
         oil.Emit(OpCodes.Ldloc, oCam);
         oil.Emit(OpCodes.Ldc_I4_0);
         oil.Emit(OpCodes.Callvirt, setCamMsaaRef);
+        oil.Emit(OpCodes.Ldloc, oCam);
+        oil.Emit(OpCodes.Ldc_I4_0); // Disable desktop OnMouse* raycasts (kills SendMouseEvents:DoSendMouseEvents)
+        oil.Emit(OpCodes.Callvirt, setCamEventMaskRef);
         oil.Append(oCamNext);
         oil.Emit(OpCodes.Ldc_I4_1);
         oil.Emit(OpCodes.Add);
@@ -1684,7 +1708,9 @@ internal static class Program
         oil.Emit(OpCodes.Blt, oMrBody);
         oil.Append(oAfterMr);
 
-        // Pass B: ParticleSystem budget (FindObjectsOfTypeAll + scene.IsValid() catches inactive _FORESTMOTHER_BOSS 60 VineParticles! Thin 6->1, cap maxParticles <= 12)
+        // Pass B: ParticleSystem budget (FindObjectsOfTypeAll + scene.IsValid() catches inactive _FORESTMOTHER_BOSS 60 VineParticles!)
+        // Keep 1/15 VineParticles (4 active on _FORESTMOTHER_BOSS) with maxParticles<=3; SlamParticle<=6; others<=8.
+        // Slashes Job.Worker TransformParticleMeshAnimatedUVs CPU cost on 133-vert 3D Cloud mesh particles by ~70%.
         var oAfterPs = oil.Create(OpCodes.Nop);
         var oPsCond = oil.Create(OpCodes.Ldloc, oI);
         var oPsNext = oil.Create(OpCodes.Ldloc, oI);
@@ -1700,6 +1726,9 @@ internal static class Program
 
         var oPsBody = oil.Create(OpCodes.Ldloc, oObjArr);
         var oPsCapMax = oil.Create(OpCodes.Ldloc, oPs);
+        var oPsCap3 = oil.Create(OpCodes.Ldloc, oPs);
+        var oPsCheckSlam = oil.Create(OpCodes.Ldloc, oName);
+        var oPsCap6 = oil.Create(OpCodes.Ldloc, oPs);
         oil.Append(oPsBody);
         oil.Emit(OpCodes.Ldloc, oI);
         oil.Emit(OpCodes.Ldelem_Ref);
@@ -1729,27 +1758,58 @@ internal static class Program
         oil.Emit(OpCodes.Ldloc, oName);
         oil.Emit(OpCodes.Ldstr, "VineParticles");
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
-        oil.Emit(OpCodes.Brfalse, oPsCapMax);
+        oil.Emit(OpCodes.Brfalse, oPsCheckSlam);
         oil.Emit(OpCodes.Ldloc, oPs);
         oil.Emit(OpCodes.Call, objGetInstanceIdRef);
         oil.Emit(OpCodes.Ldc_I4, 15); // Keep 1/15 VineParticles (4 active on _FORESTMOTHER_BOSS, 1 per vine)
         oil.Emit(OpCodes.Rem_Un);
-        oil.Emit(OpCodes.Brfalse, oPsCapMax);
+        oil.Emit(OpCodes.Brfalse, oPsCap3);
         oil.Emit(OpCodes.Ldloc, oPs);
         oil.Emit(OpCodes.Callvirt, getGoRef);
         oil.Emit(OpCodes.Ldc_I4_0);
         oil.Emit(OpCodes.Callvirt, goSetActiveRef);
         oil.Emit(OpCodes.Br, oPsNext);
 
+        // Kept VineParticles: cap maxParticles <= 3
+        oil.Append(oPsCap3);
+        oil.Emit(OpCodes.Callvirt, psGetMainRef);
+        oil.Emit(OpCodes.Stloc, oPsMain);
+        oil.Emit(OpCodes.Ldloca, oPsMain);
+        oil.Emit(OpCodes.Call, psMainGetMaxRef);
+        oil.Emit(OpCodes.Ldc_I4_3);
+        oil.Emit(OpCodes.Ble, oPsNext);
+        oil.Emit(OpCodes.Ldloca, oPsMain);
+        oil.Emit(OpCodes.Ldc_I4_3);
+        oil.Emit(OpCodes.Call, psMainSetMaxRef);
+        oil.Emit(OpCodes.Br, oPsNext);
+
+        // SlamParticle: cap maxParticles <= 6
+        oil.Append(oPsCheckSlam);
+        oil.Emit(OpCodes.Ldstr, "SlamParticle");
+        oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+        oil.Emit(OpCodes.Brfalse, oPsCapMax);
+        oil.Append(oPsCap6);
+        oil.Emit(OpCodes.Callvirt, psGetMainRef);
+        oil.Emit(OpCodes.Stloc, oPsMain);
+        oil.Emit(OpCodes.Ldloca, oPsMain);
+        oil.Emit(OpCodes.Call, psMainGetMaxRef);
+        oil.Emit(OpCodes.Ldc_I4_6);
+        oil.Emit(OpCodes.Ble, oPsNext);
+        oil.Emit(OpCodes.Ldloca, oPsMain);
+        oil.Emit(OpCodes.Ldc_I4_6);
+        oil.Emit(OpCodes.Call, psMainSetMaxRef);
+        oil.Emit(OpCodes.Br, oPsNext);
+
+        // All other non-Player ParticleSystems: cap maxParticles <= 8
         oil.Append(oPsCapMax);
         oil.Emit(OpCodes.Callvirt, psGetMainRef);
         oil.Emit(OpCodes.Stloc, oPsMain);
         oil.Emit(OpCodes.Ldloca, oPsMain);
         oil.Emit(OpCodes.Call, psMainGetMaxRef);
-        oil.Emit(OpCodes.Ldc_I4, 12);
+        oil.Emit(OpCodes.Ldc_I4_8);
         oil.Emit(OpCodes.Ble, oPsNext);
         oil.Emit(OpCodes.Ldloca, oPsMain);
-        oil.Emit(OpCodes.Ldc_I4, 12);
+        oil.Emit(OpCodes.Ldc_I4_8);
         oil.Emit(OpCodes.Call, psMainSetMaxRef);
 
         oil.Append(oPsNext);
@@ -1933,8 +1993,10 @@ internal static class Program
         oil.Emit(OpCodes.Blt, oRbBody);
         oil.Append(oAfterRb);
 
-        // Pass E: Alternate-thin _FORESTMOTHER_BOSS DamageDiversion Vine_* trigger CapsuleColliders (64 -> 32).
-        // Disable odd segments (1,3,5,7,9,11,13,15) and extend even segments' height 2.0 -> 3.7 (1.85x) for gap-free coverage.
+        // Pass E: Thin _FORESTMOTHER_BOSS DamageDiversion Vine_* trigger CapsuleColliders (64 -> 24, keeping
+        // base/every-3rd/tip segments B0/B1, B4, B7, B10, B13, B15/B16 with 2.45x extended height for gap-free coverage).
+        // Do NOT attach per-bone kinematic Rigidbodies (profiling showed 32 kinematic RBs regress PhysX by +2.24 ms/frame
+        // due to Transform::GetPosition/WritePose sync; pruning Layer 18 Tentacle vs Layer 8 World in PhysicsManager is far faster).
         var ddTypeOpt = mod.GetType("DamageDiversion");
         var colDef = physAsm.MainModule.GetType("UnityEngine.Collider");
         var colSetEnabledRef = mod.ImportReference(colDef.Methods.First(m => m.Name == "set_enabled" && m.Parameters.Count == 1));
@@ -1996,14 +2058,14 @@ internal static class Program
             oil.Emit(OpCodes.Ldnull);
             oil.Emit(OpCodes.Call, objEqRef);
             oil.Emit(OpCodes.Brtrue, oDdNext);
-            foreach (string oddTag in new[] { "1_", "3_", "5_", "7_", "9_" })
+            foreach (string dropTag in new[] { "B2_", "B3_", "B5_", "B6_", "B8_", "B9_", "B11_", "B12_", "B14_" })
             {
                 oil.Emit(OpCodes.Ldloc, oName);
-                oil.Emit(OpCodes.Ldstr, oddTag);
+                oil.Emit(OpCodes.Ldstr, dropTag);
                 oil.Emit(OpCodes.Callvirt, strContainsRef);
                 oil.Emit(OpCodes.Brtrue, oDdDisable);
             }
-            // Even vine segment (2,4,6,8,10,12,14,16): extend height 2.0 -> 3.7 once
+            // Kept vine segments (B0/B1, B4, B7, B10, B13, B15/B16): extend height 2.0 -> 4.9 once for gap-free hitbox
             oil.Emit(OpCodes.Ldloc, oCap);
             oil.Emit(OpCodes.Callvirt, capGetHeightRef);
             oil.Emit(OpCodes.Ldc_R4, 2.5f);
@@ -2011,11 +2073,11 @@ internal static class Program
             oil.Emit(OpCodes.Ldloc, oCap);
             oil.Emit(OpCodes.Ldloc, oCap);
             oil.Emit(OpCodes.Callvirt, capGetHeightRef);
-            oil.Emit(OpCodes.Ldc_R4, 1.85f);
+            oil.Emit(OpCodes.Ldc_R4, 2.45f);
             oil.Emit(OpCodes.Mul);
             oil.Emit(OpCodes.Callvirt, capSetHeightRef);
             oil.Emit(OpCodes.Br, oDdNext);
-            // Odd vine segment (1,3,5,7,9,11,13,15): disable collider
+            // Dropped intermediate vine segments: disable collider
             oil.Append(oDdDisable);
             oil.Emit(OpCodes.Ldc_I4_0);
             oil.Emit(OpCodes.Callvirt, colSetEnabledRef);
@@ -2508,7 +2570,7 @@ internal static class Program
                 Console.WriteLine("[DeathsDoorPatcher] Pinned Dithering blue-noise index to 0");
         }
 
-        // 3d. Bloom.IsEnabledAndSupported(): enable only when DD_BLOOM=1, or DD_TIER=high && DD_BLOOM!=0
+        // 3d/3e. Cached static helper DDPostProcessCache so Bloom/Grain never call Environment.GetEnvironmentVariable per frame!
         var bloomType = asm.MainModule.GetType("UnityEngine.Rendering.PostProcessing.Bloom");
         using var ppMscorlib = ReadAssembly(Path.Combine(managedDir, "mscorlib.dll"), managedDir);
         var envGet = asm.MainModule.ImportReference(
@@ -2518,56 +2580,109 @@ internal static class Program
             ppMscorlib.MainModule.GetType("System.String").Methods
                 .First(m => m.Name == "op_Equality" && m.Parameters.Count == 2));
 
+        var existingPpCache = asm.MainModule.GetType("DDPostProcessCache");
+        if (existingPpCache != null) asm.MainModule.Types.Remove(existingPpCache);
+        var ppCacheType = new TypeDefinition(
+            "", "DDPostProcessCache",
+            TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+            asm.MainModule.TypeSystem.Object);
+        var bloomCacheF = new FieldDefinition("_bloom", FieldAttributes.Private | FieldAttributes.Static, asm.MainModule.TypeSystem.Int32);
+        var grainCacheF = new FieldDefinition("_grain", FieldAttributes.Private | FieldAttributes.Static, asm.MainModule.TypeSystem.Int32);
+        var lastVolLayerF = new FieldDefinition("_lastVolLayer", FieldAttributes.Assembly | FieldAttributes.Static, pplType);
+        ppCacheType.Fields.Add(bloomCacheF);
+        ppCacheType.Fields.Add(grainCacheF);
+        ppCacheType.Fields.Add(lastVolLayerF);
+
+        var allowBloomM = new MethodDefinition("AllowBloom", MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, asm.MainModule.TypeSystem.Boolean);
+        {
+            var cil = allowBloomM.Body.GetILProcessor();
+            var lblCached = cil.Create(OpCodes.Ldsfld, bloomCacheF);
+            var lblYes = cil.Create(OpCodes.Ldc_I4_2);
+            var lblNo = cil.Create(OpCodes.Ldc_I4_1);
+            var lblStore = cil.Create(OpCodes.Stsfld, bloomCacheF);
+            cil.Emit(OpCodes.Ldsfld, bloomCacheF);
+            cil.Emit(OpCodes.Brtrue, lblCached);
+            cil.Emit(OpCodes.Ldstr, "DD_BLOOM");
+            cil.Emit(OpCodes.Call, envGet);
+            cil.Emit(OpCodes.Ldstr, "1");
+            cil.Emit(OpCodes.Call, strEq);
+            cil.Emit(OpCodes.Brtrue, lblYes);
+            cil.Emit(OpCodes.Ldstr, "DD_BLOOM");
+            cil.Emit(OpCodes.Call, envGet);
+            cil.Emit(OpCodes.Ldstr, "0");
+            cil.Emit(OpCodes.Call, strEq);
+            cil.Emit(OpCodes.Brtrue, lblNo);
+            cil.Emit(OpCodes.Ldstr, "DD_TIER");
+            cil.Emit(OpCodes.Call, envGet);
+            cil.Emit(OpCodes.Ldstr, "high");
+            cil.Emit(OpCodes.Call, strEq);
+            cil.Emit(OpCodes.Brtrue, lblYes);
+            cil.Append(lblNo);
+            cil.Emit(OpCodes.Br, lblStore);
+            cil.Append(lblYes);
+            cil.Append(lblStore);
+            cil.Append(lblCached);
+            cil.Emit(OpCodes.Ldc_I4_2);
+            cil.Emit(OpCodes.Ceq);
+            cil.Emit(OpCodes.Ret);
+        }
+        ppCacheType.Methods.Add(allowBloomM);
+
+        var allowGrainM = new MethodDefinition("AllowGrain", MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, asm.MainModule.TypeSystem.Boolean);
+        {
+            var cil = allowGrainM.Body.GetILProcessor();
+            var lblCached = cil.Create(OpCodes.Ldsfld, grainCacheF);
+            var lblNo = cil.Create(OpCodes.Ldc_I4_1);
+            var lblStore = cil.Create(OpCodes.Stsfld, grainCacheF);
+            cil.Emit(OpCodes.Ldsfld, grainCacheF);
+            cil.Emit(OpCodes.Brtrue, lblCached);
+            cil.Emit(OpCodes.Ldstr, "DD_TIER");
+            cil.Emit(OpCodes.Call, envGet);
+            cil.Emit(OpCodes.Ldstr, "high");
+            cil.Emit(OpCodes.Call, strEq);
+            cil.Emit(OpCodes.Brfalse, lblNo);
+            cil.Emit(OpCodes.Ldc_I4_2);
+            cil.Emit(OpCodes.Br, lblStore);
+            cil.Append(lblNo);
+            cil.Append(lblStore);
+            cil.Append(lblCached);
+            cil.Emit(OpCodes.Ldc_I4_2);
+            cil.Emit(OpCodes.Ceq);
+            cil.Emit(OpCodes.Ret);
+        }
+        ppCacheType.Methods.Add(allowGrainM);
+        asm.MainModule.Types.Add(ppCacheType);
+
         var bloomEnabled = bloomType?.Methods.FirstOrDefault(m => m.Name == "IsEnabledAndSupported" && m.HasBody && m.Parameters.Count == 1);
         if (bloomEnabled != null)
         {
             var il = bloomEnabled.Body.GetILProcessor();
             WidenShortBranches(bloomEnabled.Body);
             var first = bloomEnabled.Body.Instructions[0];
-            var lblRetFalse = il.Create(OpCodes.Ldc_I4_0);
-            var lblCheckTier = il.Create(OpCodes.Ldstr, "DD_TIER");
-            // if (DD_BLOOM == "1") goto first
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "DD_BLOOM"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, envGet));
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "1"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, strEq));
+            il.InsertBefore(first, il.Create(OpCodes.Call, allowBloomM));
             il.InsertBefore(first, il.Create(OpCodes.Brtrue, first));
-            // if (DD_BLOOM == "0") return false
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "DD_BLOOM"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, envGet));
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "0"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, strEq));
-            il.InsertBefore(first, il.Create(OpCodes.Brtrue, lblRetFalse));
-            // if (DD_TIER == "high") goto first
-            il.InsertBefore(first, lblCheckTier);
-            il.InsertBefore(first, il.Create(OpCodes.Call, envGet));
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "high"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, strEq));
-            il.InsertBefore(first, il.Create(OpCodes.Brtrue, first));
-            // return false
-            il.InsertBefore(first, lblRetFalse);
+            il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_0));
             il.InsertBefore(first, il.Create(OpCodes.Ret));
             WidenShortBranches(bloomEnabled.Body);
             modified = true;
-            Console.WriteLine("[DeathsDoorPatcher] Patched Bloom.IsEnabledAndSupported() -> enabled only on DD_TIER=high or DD_BLOOM=1");
+            Console.WriteLine("[DeathsDoorPatcher] Patched Bloom.IsEnabledAndSupported() -> cached DD_TIER/DD_BLOOM check");
         }
 
-        // 3e. Grain.IsEnabledAndSupported(): disable Grain on DD_TIER=low/med (saves 128x128 FBO pass)
+        // 3e. Grain.IsEnabledAndSupported(): disable Grain on DD_TIER=low/med (cached, saves 128x128 FBO pass + getenv)
         var grainType = asm.MainModule.GetType("UnityEngine.Rendering.PostProcessing.Grain");
         var grainEnabled = grainType?.Methods.FirstOrDefault(m => m.Name == "IsEnabledAndSupported" && m.HasBody && m.Parameters.Count == 1);
         if (grainEnabled != null)
         {
             var il = grainEnabled.Body.GetILProcessor();
+            WidenShortBranches(grainEnabled.Body);
             var first = grainEnabled.Body.Instructions[0];
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "DD_TIER"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, envGet));
-            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "high"));
-            il.InsertBefore(first, il.Create(OpCodes.Call, strEq));
-            il.InsertBefore(first, il.Create(OpCodes.Brtrue_S, first));
+            il.InsertBefore(first, il.Create(OpCodes.Call, allowGrainM));
+            il.InsertBefore(first, il.Create(OpCodes.Brtrue, first));
             il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_0));
             il.InsertBefore(first, il.Create(OpCodes.Ret));
+            WidenShortBranches(grainEnabled.Body);
             modified = true;
-            Console.WriteLine("[DeathsDoorPatcher] Patched Grain.IsEnabledAndSupported() -> disabled on non-high tiers");
+            Console.WriteLine("[DeathsDoorPatcher] Patched Grain.IsEnabledAndSupported() -> cached non-high disable");
         }
 
         // 3f. BloomRenderer.Render(): force fastMode = true and cap diffusion on med tier (cuts pyramid FBO switches)
@@ -2670,6 +2785,40 @@ internal static class Program
                 WidenShortBranches(cgRender.Body);
                 modified = true;
                 Console.WriteLine("[DeathsDoorPatcher] Throttled ColorGradingRenderer.RenderHDRPipeline2D() LUT bake to every 8th frame");
+            }
+        }
+
+        // 3h. PostProcessManager.UpdateSettings(): throttle volume blending 4x on low/med tier while
+        // always running immediately whenever a new PostProcessLayer (scene/camera) appears.
+        var ppmType = asm.MainModule.GetType("UnityEngine.Rendering.PostProcessing.PostProcessManager");
+        var ppmUpd = ppmType?.Methods.FirstOrDefault(m => m.Name == "UpdateSettings" && m.HasBody && m.Parameters.Count == 2);
+        if (ppmUpd != null && File.Exists(corePath))
+        {
+            using var pmCore = ReadAssembly(corePath, managedDir);
+            var pmTimeDef = pmCore.MainModule.GetType("UnityEngine.Time")?.Methods.FirstOrDefault(m => m.Name == "get_frameCount" && m.Parameters.Count == 0);
+            if (pmTimeDef != null)
+            {
+                WidenShortBranches(ppmUpd.Body);
+                var il = ppmUpd.Body.GetILProcessor();
+                var first = ppmUpd.Body.Instructions[0];
+                var lblUpdate = il.Create(OpCodes.Ldarg_1);
+                // if (!AllowGrain() && _lastVolLayer == postProcessLayer && (Time.frameCount & 3) != 0) return;
+                // _lastVolLayer = postProcessLayer;
+                il.InsertBefore(first, il.Create(OpCodes.Call, allowGrainM));
+                il.InsertBefore(first, il.Create(OpCodes.Brtrue, first));
+                il.InsertBefore(first, il.Create(OpCodes.Ldsfld, lastVolLayerF));
+                il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(first, il.Create(OpCodes.Bne_Un, lblUpdate));
+                il.InsertBefore(first, il.Create(OpCodes.Call, asm.MainModule.ImportReference(pmTimeDef)));
+                il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_3));
+                il.InsertBefore(first, il.Create(OpCodes.And));
+                il.InsertBefore(first, il.Create(OpCodes.Brfalse, lblUpdate));
+                il.InsertBefore(first, il.Create(OpCodes.Ret));
+                il.InsertBefore(first, lblUpdate);
+                il.InsertBefore(first, il.Create(OpCodes.Stsfld, lastVolLayerF));
+                WidenShortBranches(ppmUpd.Body);
+                modified = true;
+                Console.WriteLine("[DeathsDoorPatcher] Throttled PostProcessManager.UpdateSettings() 4x on low/med tier");
             }
         }
 
@@ -3894,6 +4043,93 @@ internal static class Program
             WidenShortBranches(orGen.Body);
             modified = true;
             Console.WriteLine("[DeathsDoorPatcher] Halved ObjectRing.count (12 -> 6) on low tier");
+        }
+
+        // 17) Throttle ForestSpiritController.updateCulling() from 50 Hz -> ~6 Hz (every 8th frame)
+        var fscType = mod.GetType("ForestSpiritController");
+        var fscCull = fscType?.Methods.FirstOrDefault(m => m.Name == "updateCulling" && m.HasBody);
+        if (fscCull != null && timeGetFrameCount != null)
+        {
+            var tfc17 = mod.ImportReference(timeGetFrameCount);
+            WidenShortBranches(fscCull.Body);
+            var il17 = fscCull.Body.GetILProcessor();
+            var first17 = fscCull.Body.Instructions[0];
+            il17.InsertBefore(first17, il17.Create(OpCodes.Call, tfc17));
+            il17.InsertBefore(first17, il17.Create(OpCodes.Ldc_I4_7));
+            il17.InsertBefore(first17, il17.Create(OpCodes.And));
+            il17.InsertBefore(first17, il17.Create(OpCodes.Brfalse, first17));
+            il17.InsertBefore(first17, il17.Create(OpCodes.Ret));
+            WidenShortBranches(fscCull.Body);
+            modified = true;
+            Console.WriteLine("[DeathsDoorPatcher] Throttled ForestSpiritController.updateCulling() 8x (~6 Hz)");
+        }
+
+        // 18) CookieGenerator: downscale 1024x1024 light-cookie RenderTexture -> 256x256 and throttle OnRenderObject()
+        // blit to every 3rd frame on low/med tier (eliminates full-res 1024x1024 RT Pass 2 fillrate overhead).
+        var cgType = mod.GetType("CookieGenerator");
+        var cgStart = cgType?.Methods.FirstOrDefault(m => m.Name == "Start" && m.HasBody);
+        var cgOnRender = cgType?.Methods.FirstOrDefault(m => m.Name == "OnRenderObject" && m.HasBody);
+        var cgTargetRtF = cgType?.Fields.FirstOrDefault(f => f.Name == "targetTexture");
+        var rtDef = coreAsm.MainModule.GetType("UnityEngine.RenderTexture");
+        var rtRelease = rtDef?.Methods.FirstOrDefault(m => m.Name == "Release" && m.Parameters.Count == 0);
+        var rtCreate = rtDef?.Methods.FirstOrDefault(m => m.Name == "Create" && m.Parameters.Count == 0);
+        var rtGetW = rtDef?.Methods.FirstOrDefault(m => m.Name == "get_width" && m.Parameters.Count == 0);
+        var rtSetW = rtDef?.Methods.FirstOrDefault(m => m.Name == "set_width" && m.Parameters.Count == 1);
+        var rtSetH = rtDef?.Methods.FirstOrDefault(m => m.Name == "set_height" && m.Parameters.Count == 1);
+        if (cgStart != null && cgTargetRtF != null && isHighMethod != null &&
+            rtRelease != null && rtCreate != null && rtGetW != null && rtSetW != null && rtSetH != null)
+        {
+            WidenShortBranches(cgStart.Body);
+            var il18 = cgStart.Body.GetILProcessor();
+            var first18 = cgStart.Body.Instructions[0];
+            // if (!DDPortRuntime.IsHighTier() && targetTexture != null && targetTexture.width > 256)
+            // { targetTexture.Release(); targetTexture.width = 256; targetTexture.height = 256; targetTexture.Create(); }
+            il18.InsertBefore(first18, il18.Create(OpCodes.Call, isHighMethod));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Brtrue, first18));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldnull));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Call, objNeqRef));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Brfalse, first18));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, mod.ImportReference(rtGetW)));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldc_I4, 256));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ble, first18));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, mod.ImportReference(rtRelease)));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldc_I4, 256));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, mod.ImportReference(rtSetW)));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldc_I4, 256));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, mod.ImportReference(rtSetH)));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, mod.ImportReference(rtCreate)));
+            il18.InsertBefore(first18, il18.Create(OpCodes.Pop));
+            WidenShortBranches(cgStart.Body);
+            modified = true;
+        }
+        if (cgOnRender != null && isHighMethod != null && timeGetFrameCount != null)
+        {
+            var tfc18 = mod.ImportReference(timeGetFrameCount);
+            WidenShortBranches(cgOnRender.Body);
+            var il18r = cgOnRender.Body.GetILProcessor();
+            var first18r = cgOnRender.Body.Instructions[0];
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Call, isHighMethod));
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Brtrue, first18r));
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Call, tfc18));
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Ldc_I4_3));
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Rem));
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Brfalse, first18r));
+            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Ret));
+            WidenShortBranches(cgOnRender.Body);
+            modified = true;
+            Console.WriteLine("[DeathsDoorPatcher] Optimized CookieGenerator (256x256 RT + 3x OnRenderObject blit throttle on low/med)");
         }
 
         return modified;
