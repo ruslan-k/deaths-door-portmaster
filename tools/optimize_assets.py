@@ -4,7 +4,9 @@ Apply Unity asset optimizations to Death's Door's staged globalgamemanagers:
 
 1. --hdr32: Switch GraphicsSettings Tier1/Tier2/Tier3 CameraHDRMode from FP16 (1)
    to R11G11B10 (2, 32-bit GL_R11F_G11F_B10F), halving HDR bandwidth on Mali GPUs.
-   (UI3D and ParticeTex TargetTexture cameras use explicit ARGB32 RenderTextures.)
+   (Auxiliary TargetTexture/overlay cameras such as UI3D cam, UICam, and
+   _ParticleTextureCam are forced to m_HDR=False under --forward-mobile so R11G11B10
+   never strips their alpha channel.)
 2. --no-warn-stacktrace: Disable Mono script stack-trace unwinding for Warning and Log
    messages in PlayerSettings.m_StackTraceTypes (keeping Error/Assert/Exception intact).
 3. --native-res: Ensure PlayerSettings.defaultIsNativeResolution is True so UA_RENDER_SIZE
@@ -477,6 +479,7 @@ def optimize_forward_mobile(data_dir: str) -> None:
     )
 
     hbao_script_ids: set[int] = set()
+    shader_names: dict[tuple[str, int], str] = {}
     envs: list[tuple[str, object]] = []
     for fname in files:
         env = UnityPy.load(os.path.join(data_dir, fname))
@@ -486,9 +489,26 @@ def optimize_forward_mobile(data_dir: str) -> None:
                 tree = obj.read_typetree()
                 if tree.get("m_ClassName") == "HBAO":
                     hbao_script_ids.add(obj.path_id)
+            elif obj.type.name == "Shader":
+                tree = obj.read_typetree()
+                sname = tree.get("m_ParsedForm", {}).get("m_Name") or tree.get("m_Name", "")
+                if sname:
+                    shader_names[(fname, obj.path_id)] = sname
+
+    def _resolve_shader(fname: str, sf, pptr: dict) -> tuple[str, int] | None:
+        fid = pptr.get("m_FileID", 0)
+        pid = pptr.get("m_PathID", 0)
+        if not pid:
+            return None
+        if fid == 0:
+            return (fname, pid)
+        if 1 <= fid <= len(sf.externals):
+            return (os.path.basename(sf.externals[fid - 1].path.replace("\\", "/")), pid)
+        return None
 
     swapped_shaders = 0
     fwd_cams = 0
+    ldr_aux_cams = 0
     disabled_hbao = 0
     capped_smr = 0
     capped_mesh_ps = 0
@@ -512,6 +532,8 @@ def optimize_forward_mobile(data_dir: str) -> None:
         "SwampWaterSolid": ((0.27, 0.31, 0.24, 1.0), (0.05, 0.05, 0.07, 1.0)),
         "SwampWaterSolid_graveyard_caves": ((0.20, 0.24, 0.18, 1.0), (0.05, 0.05, 0.07, 1.0)),
         "GrandmaWaterSolid 3": ((0.25, 0.28, 0.25, 1.0), (0.06, 0.07, 0.08, 1.0)),
+        "grandmaFloorWhite_Decay": ((0.16, 0.16, 0.16, 1.0), (0.08, 0.08, 0.09, 1.0)),
+        "grandmaFloor_Decay": ((0.12, 0.12, 0.13, 1.0), (0.06, 0.06, 0.07, 1.0)),
     }
 
     for fname, env in envs:
@@ -558,6 +580,13 @@ def optimize_forward_mobile(data_dir: str) -> None:
                 if tree.get("m_AllowMSAA"):
                     tree["m_AllowMSAA"] = False
                     cmod = True
+                has_rt = tree.get("m_TargetTexture", {}).get("m_PathID", 0) != 0
+                clear_flags = tree.get("m_ClearFlags", 0)
+                if (has_rt or clear_flags in (3, 4)) and tree.get("m_HDR"):
+                    tree["m_HDR"] = False
+                    cmod = True
+                    ldr_aux_cams += 1
+                    print(f"[optimize_assets] {fname}:{obj.path_id} Camera m_HDR True -> False (rt={has_rt}, clearFlags={clear_flags})")
                 if cmod:
                     obj.save_typetree(tree)
                     fwd_cams += 1
@@ -592,6 +621,20 @@ def optimize_forward_mobile(data_dir: str) -> None:
                         mmod = True
                         fixed_stencil_queues += 1
                         print(f"[optimize_assets] {fname}: '{mname}' renderQueue {old_rq} -> {want_rq}")
+                else:
+                    sref = _resolve_shader(fname, obj.assets_file, tree.get("m_Shader", {}))
+                    sname = shader_names.get(sref, "") if sref else ""
+                    old_rq = int(tree.get("m_CustomRenderQueue", -1))
+                    if sname == "Custom/Dissolve Keyhole Mask" and old_rq == -1:
+                        tree["m_CustomRenderQueue"] = 2450
+                        mmod = True
+                        fixed_stencil_queues += 1
+                        print(f"[optimize_assets] {fname}: '{mname}' ({sname}) renderQueue -1 -> 2450")
+                    elif sname in ("Stencil/Stencil Render Keyhole", "Stencil/Stencil Render Keyhole Z") and old_rq == -1:
+                        tree["m_CustomRenderQueue"] = 2460
+                        mmod = True
+                        fixed_stencil_queues += 1
+                        print(f"[optimize_assets] {fname}: '{mname}' ({sname}) renderQueue -1 -> 2460")
                 if isinstance(floats, list):
                     for idx, entry in enumerate(floats):
                         if len(entry) >= 2 and entry[0] in zero_denom_mat_floats and entry[1] == 0.0:
@@ -653,6 +696,7 @@ def optimize_forward_mobile(data_dir: str) -> None:
     print(
         f"[optimize_assets] --forward-mobile total: "
         f"shaders_lod150={swapped_shaders}, forward_cams={fwd_cams}, "
+        f"ldr_aux_cams={ldr_aux_cams}, "
         f"hbao_disabled={disabled_hbao}, smr_bone2={capped_smr}, "
         f"mesh_ps_capped={capped_mesh_ps}, "
         f"zero_denom_mats={fixed_zero_denoms}, bc6_cubemaps={bc6_converted}, "
