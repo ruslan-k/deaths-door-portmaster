@@ -1,0 +1,288 @@
+diff --git a/setup-rs/crates/texcodec/src/image.rs b/setup-rs/crates/texcodec/src/image.rs
+index 8bcb628..e8d0fe5 100644
+--- a/setup-rs/crates/texcodec/src/image.rs
++++ b/setup-rs/crates/texcodec/src/image.rs
+@@ -352,11 +352,41 @@ pub fn resize_rows_into(
+     Ok(())
+ }
+ 
+-/// textures.py downscale(): an RGBA image -> w x h, filtered with premultiplied alpha.
++/// True when alpha == 0 pixels hold substantial non-black RGB data (e.g. opaque PBR textures
++/// packing smoothness/gloss/masks in alpha, dilated textures, or white-RGB-on-alpha icons/masks)
++/// so premultiplying before resize would destroy RGB and bleed dark halos on low-alpha edges.
++pub fn straight_alpha_resize(px: &[u8]) -> bool {
++    let mut zero_count = 0usize;
++    let mut non_black = 0usize;
++    for p in px.chunks_exact(4) {
++        if p[3] == 0 {
++            zero_count += 1;
++            if p[0] > 8 || p[1] > 8 || p[2] > 8 {
++                non_black += 1;
++            }
++        }
++    }
++    zero_count > 0 && non_black * 5 >= zero_count
++}
++
++/// Resize an RGBA image without premultiplying by alpha (preserves RGB when alpha holds
++/// smoothness/gloss/masks or dilated edge color).
++pub fn downscale_straight(img: Rgba, w: usize, h: usize) -> Result<Rgba, Error> {
++    if (img.width, img.height) == (w, h) {
++        return Ok(img);
++    }
++    resize(&img, w, h, None)
++}
++
++/// textures.py downscale(): an RGBA image -> w x h, filtered with premultiplied alpha unless
++/// straight_alpha_resize() detects non-black RGB packed under alpha == 0.
+ pub fn downscale(img: Rgba, w: usize, h: usize) -> Result<Rgba, Error> {
+     if (img.width, img.height) == (w, h) {
+         return Ok(img);
+     }
++    if straight_alpha_resize(&img.px) {
++        return downscale_straight(img, w, h);
++    }
+     let mut pm = img;
+     pm.premultiply();
+     let mut out = resize(&pm, w, h, None)?;
+@@ -536,4 +566,56 @@ mod tests {
+         let img = Rgba::new(4, 4);
+         assert!(resize(&img, 2, 2, Some([0.0, 0.0, 4.0, 4.5])).is_err());
+     }
++
++    #[test]
++    fn downscale_preserves_straight_alpha_pbr_rgb_and_premultiplies_sprites() {
++        // Opaque PBR texture packing roughness/smoothness into alpha (varied non-black RGB with A==0).
++        let (w, h) = (16, 16);
++        let mut pbr_px = Vec::with_capacity(w * h * 4);
++        for y in 0..h {
++            for x in 0..w {
++                let v = (60 + (x + y) * 6) as u8;
++                let a = if x == 0 && y == 0 { 128 } else { 0 };
++                pbr_px.extend_from_slice(&[v, v.saturating_sub(10), v.saturating_sub(20), a]);
++            }
++        }
++        assert!(straight_alpha_resize(&pbr_px));
++        let pbr_out = downscale(Rgba { width: w, height: h, px: pbr_px }, 8, 8).unwrap();
++        let mean_r: u32 = pbr_out.px.chunks_exact(4).map(|p| p[0] as u32).sum::<u32>() / 64;
++        assert!(mean_r > 100, "PBR RGB under A==0 should be preserved, got mean_r={mean_r}");
++
++        // Transparent sprite with black (0,0,0,0) background should still use premultiplied resize.
++        let mut spr_px = vec![0u8; w * h * 4];
++        for y in 4..12 {
++            for x in 4..12 {
++                let i = (y * w + x) * 4;
++                spr_px[i..i + 4].copy_from_slice(&[200, 100, 50, 255]);
++            }
++        }
++        assert!(!straight_alpha_resize(&spr_px));
++        let spr_img = Rgba { width: w, height: h, px: spr_px };
++        let mut expected = spr_img.clone();
++        expected.premultiply();
++        let mut expected = resize(&expected, 8, 8, None).unwrap();
++        expected.unpremultiply();
++        let spr_out = downscale(spr_img, 8, 8).unwrap();
++        assert_eq!(spr_out, expected);
++
++        // Uniform white RGB under A==0 icon/mask must stay straight-alpha (mean RGB stays 255).
++        let mut icon_px = [255, 255, 255, 0].repeat(w * h);
++        for y in 4..12 {
++            for x in 4..12 {
++                icon_px[(y * w + x) * 4 + 3] = 255;
++            }
++        }
++        assert!(straight_alpha_resize(&icon_px));
++        let icon_out = downscale(Rgba { width: w, height: h, px: icon_px }, 8, 8).unwrap();
++        let mean_icon_r: u32 = icon_out.px.chunks_exact(4).map(|p| p[0] as u32).sum::<u32>() / 64;
++        assert_eq!(mean_icon_r, 255, "white-on-alpha icon RGB must stay 255, got {mean_icon_r}");
++
++        // All-transparent band with 1 stray noise pixel must NOT trigger straight-alpha resize.
++        let mut noise_px = vec![0u8; w * h * 4];
++        noise_px[0] = 12;
++        assert!(!straight_alpha_resize(&noise_px));
++    }
+ }
+diff --git a/setup-rs/crates/texcodec/src/texture.rs b/setup-rs/crates/texcodec/src/texture.rs
+index 655cd2b..0bb32c5 100644
+--- a/setup-rs/crates/texcodec/src/texture.rs
++++ b/setup-rs/crates/texcodec/src/texture.rs
+@@ -490,9 +490,12 @@ pub fn prepare(
+     } else {
+         None
+     };
+-    let first = prof::time(Stage::Prepare, || -> Result<Rgba, Error> {
++    let (first, straight) = prof::time(Stage::Prepare, || -> Result<(Rgba, bool), Error> {
+         Ok(match small {
+-            Some(s) => s,
++            Some(s) => {
++                let st = image::straight_alpha_resize(&s.px);
++                (s, st)
++            }
+             None => {
+                 // tex.image (decoded top first; big ones a strip of rows a core), texture_image, then
+                 // downscale (on every core where downscale_parallel can)
+@@ -502,16 +505,20 @@ pub fn prepare(
+                     _ => decode_rgba(t, raw, w, h)?,
+                 };
+                 img.flip_rows();
+-                if split && big {
+-                    downscale_parallel(img, ch.width, ch.height, threads)?
++                let st = image::straight_alpha_resize(&img.px);
++                let ds = if split && big {
++                    downscale_parallel_mode(img, ch.width, ch.height, threads, st)?
++                } else if st {
++                    image::downscale_straight(img, ch.width, ch.height)?
+                 } else {
+                     image::downscale(img, ch.width, ch.height)?
+-                }
++                };
++                (ds, st)
+             }
+         })
+     })?;
+     let mip_threads = if split { threads } else { 1 };
+-    let levels = prof::time(Stage::Mips, || mip_chain(first, ch.mips, mip_threads))?;
++    let levels = prof::time(Stage::Mips, || mip_chain_mode(first, ch.mips, mip_threads, straight))?;
+     Ok(Prepared {
+         nlevels: levels.len(),
+         levels,
+@@ -522,6 +529,16 @@ pub fn prepare(
+ /// [img, img/2, ...] down to `levels` images (each side halved, at least 1). The levels made from
+ /// big ones (PREP_MIN_PX) are scaled on `threads` cores (downscale_parallel: the same bytes).
+ pub fn mip_chain(img: Rgba, levels: usize, threads: usize) -> Result<Vec<Rgba>, Error> {
++    let straight = image::straight_alpha_resize(&img.px);
++    mip_chain_mode(img, levels, threads, straight)
++}
++
++fn mip_chain_mode(
++    img: Rgba,
++    levels: usize,
++    threads: usize,
++    straight: bool,
++) -> Result<Vec<Rgba>, Error> {
+     let mut out = vec![img];
+     while out.len() < levels {
+         let last = out.last().unwrap();
+@@ -531,7 +548,9 @@ pub fn mip_chain(img: Rgba, levels: usize, threads: usize) -> Result<Vec<Rgba>,
+         }
+         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+         let next = if threads > 1 && w.saturating_mul(h) >= PREP_MIN_PX {
+-            downscale_parallel(last.clone(), nw, nh, threads)?
++            downscale_parallel_mode(last.clone(), nw, nh, threads, straight)?
++        } else if straight {
++            image::downscale_straight(last.clone(), nw, nh)?
+         } else {
+             image::downscale(last.clone(), nw, nh)?
+         };
+@@ -628,6 +647,17 @@ fn par_chunks(
+ /// textures.py downscale_parallel(): downscale() a strip of output rows per task where every strip
+ /// gets the whole image's filter (else the whole image at once, as downscale()).
+ pub fn downscale_parallel(img: Rgba, w: usize, h: usize, cores: usize) -> Result<Rgba, Error> {
++    let straight = image::straight_alpha_resize(&img.px);
++    downscale_parallel_mode(img, w, h, cores, straight)
++}
++
++fn downscale_parallel_mode(
++    img: Rgba,
++    w: usize,
++    h: usize,
++    cores: usize,
++    straight: bool,
++) -> Result<Rgba, Error> {
+     let (sw, sh) = (img.width, img.height);
+     if (sw, sh) == (w, h) {
+         return Ok(img);
+@@ -636,7 +666,11 @@ pub fn downscale_parallel(img: Rgba, w: usize, h: usize, cores: usize) -> Result
+     let m = h / unit;
+     let n = (4 * cores).min(m);
+     if n < 2 {
+-        return image::downscale(img, w, h);
++        return if straight {
++            image::downscale_straight(img, w, h)
++        } else {
++            image::downscale(img, w, h)
++        };
+     }
+     let bounds: Vec<usize> = (0..=n)
+         .map(|i| ((i * m) as f64 / n as f64).round_ties_even() as usize * unit)
+@@ -647,15 +681,21 @@ pub fn downscale_parallel(img: Rgba, w: usize, h: usize, cores: usize) -> Result
+         let r = (b1 * sh / h - b0 * sh / h) as f64 / (b1 - b0) as f64;
+         (r - ratio).abs() > 0.0
+     }) {
+-        return image::downscale(img, w, h);
++        return if straight {
++            image::downscale_straight(img, w, h)
++        } else {
++            image::downscale(img, w, h)
++        };
+     }
+     let mut pm = img;
+-    // (pixel by pixel: on every core, the same bytes)
+-    let line = sw * 4;
+-    par_chunks(&mut pm.px, sh.div_ceil(cores) * line, cores, |_, c| {
+-        image::premultiply_px(c);
+-        Ok(())
+-    })?;
++    if !straight {
++        // (pixel by pixel: on every core, the same bytes)
++        let line = sw * 4;
++        par_chunks(&mut pm.px, sh.div_ceil(cores) * line, cores, |_, c| {
++            image::premultiply_px(c);
++            Ok(())
++        })?;
++    }
+     let parts = par_map(n, cores, |i| {
+         let (y0, y1) = (bounds[i], bounds[i + 1]);
+         image::resize(
+@@ -670,10 +710,12 @@ pub fn downscale_parallel(img: Rgba, w: usize, h: usize, cores: usize) -> Result
+     for (i, part) in parts.iter().enumerate() {
+         out.paste_rows(part, bounds[i]);
+     }
+-    par_chunks(&mut out.px, h.div_ceil(cores) * w * 4, cores, |_, c| {
+-        image::unpremultiply_px(c);
+-        Ok(())
+-    })?;
++    if !straight {
++        par_chunks(&mut out.px, h.div_ceil(cores) * w * 4, cores, |_, c| {
++            image::unpremultiply_px(c);
++            Ok(())
++        })?;
++    }
+     Ok(out)
+ }
+ 
+@@ -725,16 +767,17 @@ pub fn decode_downscale(
+         let s0 = (sh - b) / bh * bh;
+         let s1 = sh.min((sh - a).div_ceil(bh) * bh);
+         let data = &raw[(s0 / bh * per).min(raw.len())..(s1 / bh * per).min(raw.len())];
+-        let (mut stored, pm) =
+-            prof::time(Stage::DecodeCpu, || decode_rgba_pm(t, data, sw, s1 - s0))?;
++        let mut stored =
++            prof::time(Stage::DecodeCpu, || decode_rgba(t, data, sw, s1 - s0))?;
+         // top first: row r is source row sh - s1 + r; rows a..b are stored rows n - b + off ..
+-        // n - a + off, read in the other order (premultiplied where they are)
++        // n - a + off, read in the other order (premultiplied where they are unless straight alpha)
+         let off = sh - s1;
+         let n = s1 - s0;
+         let line = sw * 4;
+         let band = prof::Timer::new(Stage::BandCpu);
+         let (lo, hi) = (n + off - b, n + off - a);
+-        if !pm {
++        let straight = image::straight_alpha_resize(&stored.px[lo * line..hi * line]);
++        if !straight {
+             image::premultiply_px(&mut stored.px[lo * line..hi * line]);
+         }
+         let src: Vec<&[u8]> = (lo..hi)
+@@ -759,8 +802,10 @@ pub fn decode_downscale(
+             )?;
+         }
+         let _p = prof::Timer::new(Stage::PasteCpu);
+-        // (pixel by pixel: in the band's task, the same bytes as over the whole image after)
+-        image::unpremultiply_px(dst);
++        if !straight {
++            // (pixel by pixel: in the band's task, the same bytes as over the whole image after)
++            image::unpremultiply_px(dst);
++        }
+         Ok(())
+     })?;
+     Ok(Some(out))

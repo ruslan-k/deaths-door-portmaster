@@ -102,12 +102,16 @@ fi
 chmod +x "$GAMEDIR/ua_host" 2>/dev/null || true
 
 GPTOKEYB_PID=""
-if [ -n "${GPTOKEYB2:-}" ] && [ -f "$GAMEDIR/gamepad.ini" ]; then
-  $GPTOKEYB2 "ua_host" -c "$GAMEDIR/gamepad.ini" &
-  GPTOKEYB_PID=$!
-elif [ -n "${GPTOKEYB:-}" ]; then
-  $GPTOKEYB "ua_host" &
-  GPTOKEYB_PID=$!
+# Exit hotkey (Select+Start / Guide+Start) is handled natively inside ua_host; avoid gptokeyb2's
+# ~5-6% idle CPU overhead on low-tier handhelds unless explicitly requested.
+if [ "${DD_USE_GPTOKEYB:-0}" = "1" ]; then
+  if [ -n "${GPTOKEYB2:-}" ] && [ -f "$GAMEDIR/gamepad.ini" ]; then
+    $GPTOKEYB2 "ua_host" -c "$GAMEDIR/gamepad.ini" &
+    GPTOKEYB_PID=$!
+  elif [ -n "${GPTOKEYB:-}" ]; then
+    $GPTOKEYB "ua_host" &
+    GPTOKEYB_PID=$!
+  fi
 fi
 type pm_platform_helper >/dev/null 2>&1 && pm_platform_helper "$GAMEDIR/ua_host"
 
@@ -119,8 +123,8 @@ if [ -n "$GPTOKEYB_PID" ]; then
   kill -TERM "$GPTOKEYB_PID" 2>/dev/null || true
   sleep 0.1
   kill -KILL "$GPTOKEYB_PID" 2>/dev/null || true
+  pkill -9 -f "gptokeyb" 2>/dev/null || true
 fi
-pkill -9 -f "gptokeyb" 2>/dev/null || true
 type pm_finish >/dev/null 2>&1 && pm_finish
 exec >/dev/null 2>&1
 exit $rc

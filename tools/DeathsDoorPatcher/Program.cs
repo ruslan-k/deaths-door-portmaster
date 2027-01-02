@@ -539,6 +539,70 @@ internal static class Program
             }
         }
 
+        // 2g-bis. Belt-and-suspenders: force AlwaysAnimate on Cutscene hierarchy Animators when triggered
+        var restoreAnimTreeMethod = mod.GetType("DDPortRuntime")?.Methods
+            .FirstOrDefault(m => m.Name == "RestoreAnimatorTree" && m.Parameters.Count == 1);
+        var restoreDirMethod = mod.GetType("DDPortRuntime")?.Methods
+            .FirstOrDefault(m => m.Name == "RestoreDirector" && m.Parameters.Count == 1);
+        var csTrigger = mod.GetType("Cutscene")?.Methods
+            .FirstOrDefault(m => m.Name == "Trigger" && m.HasBody);
+        if (restoreAnimTreeMethod != null && csTrigger != null)
+        {
+            WidenShortBranches(csTrigger.Body);
+            var cil = csTrigger.Body.GetILProcessor();
+            var first = csTrigger.Body.Instructions[0];
+            cil.InsertBefore(first, cil.Create(OpCodes.Ldarg_0));
+            cil.InsertBefore(first, cil.Create(OpCodes.Call, restoreAnimTreeMethod));
+            WidenShortBranches(csTrigger.Body);
+            Console.WriteLine("[DeathsDoorPatcher] Hooked DDPortRuntime.RestoreAnimatorTree() into Cutscene.Trigger()");
+            modified = true;
+        }
+        if (restoreDirMethod != null)
+        {
+            int pdPlayHooked = 0;
+            foreach (var t in allTypes)
+            {
+                foreach (var m in t.Methods.Where(x => x.HasBody))
+                {
+                    var instrs = m.Body.Instructions;
+                    bool mMod = false;
+                    for (int i = 0; i < instrs.Count; i++)
+                    {
+                        var ins = instrs[i];
+                        if ((ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt) &&
+                            ins.Operand is MethodReference mr &&
+                            mr.DeclaringType.FullName == "UnityEngine.Playables.PlayableDirector" &&
+                            mr.Name == "Play" &&
+                            mr.Parameters.Count == 0)
+                        {
+                            if (!mMod)
+                            {
+                                WidenShortBranches(m.Body);
+                                mMod = true;
+                            }
+                            var origOp = ins.OpCode;
+                            var origOperand = ins.Operand;
+                            var pil = m.Body.GetILProcessor();
+                            ins.OpCode = OpCodes.Dup;
+                            ins.Operand = null;
+                            var cRestore = pil.Create(OpCodes.Call, restoreDirMethod);
+                            var cPlay = pil.Create(origOp, (MethodReference)origOperand);
+                            pil.InsertAfter(ins, cRestore);
+                            pil.InsertAfter(cRestore, cPlay);
+                            i += 2;
+                            pdPlayHooked++;
+                        }
+                    }
+                    if (mMod)
+                    {
+                        WidenShortBranches(m.Body);
+                        modified = true;
+                    }
+                }
+            }
+            Console.WriteLine($"[DeathsDoorPatcher] Hooked DDPortRuntime.RestoreDirector() before {pdPlayHooked} PlayableDirector.Play() site(s)");
+        }
+
         // 2h. On-demand depth texture for FogRenderer + Switch culling + idle script elimination + Debug.Log strip
         if (PatchFogRendererDepthFlag(mod, coreAsm)) modified = true;
         if (PatchSwitchAndLowEndOptimizations(mod, coreAsm, managedDir)) modified = true;
@@ -658,6 +722,44 @@ internal static class Program
         hil.Emit(OpCodes.Ceq);
         hil.Emit(OpCodes.Ret);
         rtType.Methods.Add(isHigh);
+
+        // Cached static flag: true on DD_TIER=low unless DD_COOKIES=1 (strips Directional light cookies to kill full-scene ForwardAdd pass)
+        var stripCookiesCacheField = new FieldDefinition(
+            "_stripCookiesCache",
+            FieldAttributes.Private | FieldAttributes.Static,
+            mod.TypeSystem.Int32); // 0 = uninit, 1 = false, 2 = true
+        rtType.Fields.Add(stripCookiesCacheField);
+
+        var stripCookies = new MethodDefinition(
+            "ShouldStripCookies",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Boolean);
+        var scil = stripCookies.Body.GetILProcessor();
+        var lblScCached = scil.Create(OpCodes.Ldsfld, stripCookiesCacheField);
+        var lblScFalse = scil.Create(OpCodes.Ldc_I4_1);
+        var lblScStore = scil.Create(OpCodes.Stsfld, stripCookiesCacheField);
+        scil.Emit(OpCodes.Ldsfld, stripCookiesCacheField);
+        scil.Emit(OpCodes.Brtrue, lblScCached);
+        scil.Emit(OpCodes.Ldstr, "DD_TIER");
+        scil.Emit(OpCodes.Call, getEnvRef);
+        scil.Emit(OpCodes.Ldstr, "low");
+        scil.Emit(OpCodes.Call, strEqRef);
+        scil.Emit(OpCodes.Brfalse, lblScFalse);
+        scil.Emit(OpCodes.Ldstr, "DD_COOKIES");
+        scil.Emit(OpCodes.Call, getEnvRef);
+        scil.Emit(OpCodes.Ldstr, "1");
+        scil.Emit(OpCodes.Call, strEqRef);
+        scil.Emit(OpCodes.Brtrue, lblScFalse);
+        scil.Emit(OpCodes.Ldc_I4_2);
+        scil.Emit(OpCodes.Br, lblScStore);
+        scil.Append(lblScFalse);
+        scil.Append(lblScStore);
+        scil.Append(lblScCached);
+        scil.Emit(OpCodes.Ldc_I4_2);
+        scil.Emit(OpCodes.Ceq);
+        scil.Emit(OpCodes.Ret);
+        WidenShortBranches(stripCookies.Body);
+        rtType.Methods.Add(stripCookies);
 
         // void ApplyTier()
         var apply = new MethodDefinition(
@@ -861,6 +963,7 @@ internal static class Program
 
         var compDef = coreAsm.MainModule.GetType("UnityEngine.Component");
         var getCompStrRef = mod.ImportReference(compDef.Methods.First(m => m.Name == "GetComponent" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
+        var getCompTypeRef = mod.ImportReference(compDef.Methods.First(m => m.Name == "GetComponent" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Type"));
 
         var mcDef = physAsm.MainModule.GetType("UnityEngine.MeshCollider");
         var mcRef = mod.ImportReference(mcDef);
@@ -1012,6 +1115,8 @@ internal static class Program
         // UnloadUnusedCjkAtlases(): _PLAYER and _GAMEMANAGER both contain duplicate 18.2 MB CJK SDF atlases;
         // unload them at scene settle so unused languages don't occupy VRAM (Unity reloads any active one on demand).
         var strContainsRef = mod.ImportReference(strDef.Methods.First(m => m.Name == "Contains" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
+        var strStartsWithRef = mod.ImportReference(strDef.Methods.First(m =>
+            m.Name == "StartsWith" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
         var tex2dRef = mod.ImportReference(coreAsm.MainModule.GetType("UnityEngine.Texture2D"));
         var objGetNameRef = mod.ImportReference(objDef.Methods.First(m => m.Name == "get_name" && m.Parameters.Count == 0));
         var unloadAssetRef = mod.ImportReference(resDef.Methods.First(m => m.Name == "UnloadAsset" && m.Parameters.Count == 1));
@@ -1088,6 +1193,7 @@ internal static class Program
 
         // OptimizeSceneCamerasAndNpcs(): enforce Forward + no MSAA on active cameras; set Directional=ForcePixel & Point/Spot=ForceVertex on low tier; cull offscreen NPC animators & SMRs
         using var animAsm = ReadAssembly(Path.Combine(managedDir, "UnityEngine.AnimationModule.dll"), managedDir);
+        using var dirAsm = ReadAssembly(Path.Combine(managedDir, "UnityEngine.DirectorModule.dll"), managedDir);
         var camDef = coreAsm.MainModule.GetType("UnityEngine.Camera");
         var camRef = mod.ImportReference(camDef);
         var getAllCamsRef = mod.ImportReference(camDef.Methods.First(m => m.Name == "get_allCameras" && m.Parameters.Count == 0));
@@ -1097,12 +1203,20 @@ internal static class Program
         var lightDef = coreAsm.MainModule.GetType("UnityEngine.Light");
         var lightRef = mod.ImportReference(lightDef);
         var lightGetTypeRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "get_type" && m.Parameters.Count == 0));
+        var lightSetTypeRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "set_type" && m.Parameters.Count == 1));
+        var lightGetSpotAngleRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "get_spotAngle" && m.Parameters.Count == 0));
+        var lightGetRangeRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "get_range" && m.Parameters.Count == 0));
         var lightSetRenderModeRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "set_renderMode" && m.Parameters.Count == 1));
+        var lightGetCookieRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "get_cookie" && m.Parameters.Count == 0));
+        var lightSetCookieRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "set_cookie" && m.Parameters.Count == 1));
+        var lightGetIntRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "get_intensity" && m.Parameters.Count == 0));
+        var lightSetIntRef = mod.ImportReference(lightDef.Methods.First(m => m.Name == "set_intensity" && m.Parameters.Count == 1));
         var smrDef = coreAsm.MainModule.GetType("UnityEngine.SkinnedMeshRenderer");
         var smrRef = mod.ImportReference(smrDef);
         var setSmrOffscreenRef = mod.ImportReference(smrDef.Methods.First(m => m.Name == "set_updateWhenOffscreen" && m.Parameters.Count == 1));
         var animDef = animAsm.MainModule.GetType("UnityEngine.Animator");
         var setAnimCullRef = mod.ImportReference(animDef.Methods.First(m => m.Name == "set_cullingMode" && m.Parameters.Count == 1));
+        var getAnimCtrlRef = mod.ImportReference(animDef.Methods.First(m => m.Name == "get_runtimeAnimatorController" && m.Parameters.Count == 0));
         var getCompsInChildRef = mod.ImportReference(compDef.Methods.First(m =>
             m.Name == "GetComponentsInChildren" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Type"));
         var npcAnimDef = mod.GetType("NPCAnimator");
@@ -1139,6 +1253,10 @@ internal static class Program
         optScene.Body.Variables.Add(oForceVert);
 
         var oil = optScene.Body.GetILProcessor();
+        // Clear any stale Redeemer focus references from a prior scene load.
+        // Call is patched right below once ClearRedeemerFocusState is constructed.
+        var oClearPlaceholder = oil.Create(OpCodes.Nop);
+        oil.Append(oClearPlaceholder);
         var oAfterCams = oil.Create(OpCodes.Nop);
         var oCamCond = oil.Create(OpCodes.Ldloc, oI);
         var oCamNext = oil.Create(OpCodes.Ldloc, oI);
@@ -1244,10 +1362,67 @@ internal static class Program
         oil.Emit(OpCodes.Ldloc, oLight);
         oil.Emit(OpCodes.Ldc_I4_1); // LightRenderMode.ForcePixel
         oil.Emit(OpCodes.Callvirt, lightSetRenderModeRef);
+        // Strip Directional light cookies on DD_TIER=low (unless DD_COOKIES=1) to eliminate the
+        // full-scene ForwardAdd (DIRECTIONAL_COOKIE) pass; scale intensity by 0.70 to preserve exposure.
+        oil.Emit(OpCodes.Call, stripCookies);
+        oil.Emit(OpCodes.Brfalse, oLightNext);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, lightGetCookieRef);
+        oil.Emit(OpCodes.Ldnull);
+        oil.Emit(OpCodes.Call, objNeqRef);
+        oil.Emit(OpCodes.Brfalse, oLightNext);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Ldnull);
+        oil.Emit(OpCodes.Callvirt, lightSetCookieRef);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, lightGetIntRef);
+        oil.Emit(OpCodes.Ldc_R4, 0.70f);
+        oil.Emit(OpCodes.Mul);
+        oil.Emit(OpCodes.Callvirt, lightSetIntRef);
         oil.Emit(OpCodes.Br, oLightNext);
         oil.Append(oLightNonDir);
         oil.Emit(OpCodes.Brfalse, oLightNext);
+        // Convert Betty's wide key spotlights (_LightSource*, Spot, spotAngle > 50, range >= 140)
+        // in level12 R_Betty & level27 to Directional (intensity *= 0.25, cookie = null, ForcePixel) so
+        // they shade coatBase per-pixel inside ForwardBase with zero 2x ForwardAdd (SPOT) pass!
+        // Idempotent: subsequent runs see type == Directional and skip this branch.
+        var oLightAsDir = oil.Create(OpCodes.Ldloc, oLight);
+        var oLightAsVert = oil.Create(OpCodes.Ldloc, oLight);
         oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, objGetNameRef);
+        oil.Emit(OpCodes.Ldstr, "_LightSource");
+        oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+        oil.Emit(OpCodes.Brfalse, oLightAsVert);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, lightGetTypeRef);
+        oil.Emit(OpCodes.Ldc_I4_0); // LightType.Spot
+        oil.Emit(OpCodes.Bne_Un, oLightAsVert);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, lightGetSpotAngleRef);
+        oil.Emit(OpCodes.Ldc_R4, 50f);
+        oil.Emit(OpCodes.Ble_Un, oLightAsVert);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, lightGetRangeRef);
+        oil.Emit(OpCodes.Ldc_R4, 140f);
+        oil.Emit(OpCodes.Blt_Un, oLightAsVert);
+        oil.Append(oLightAsDir);
+        oil.Emit(OpCodes.Ldc_I4_1); // LightType.Directional
+        oil.Emit(OpCodes.Callvirt, lightSetTypeRef);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Callvirt, lightGetIntRef);
+        oil.Emit(OpCodes.Ldc_R4, 0.25f);
+        oil.Emit(OpCodes.Mul);
+        oil.Emit(OpCodes.Callvirt, lightSetIntRef);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Ldnull);
+        oil.Emit(OpCodes.Callvirt, lightSetCookieRef);
+        oil.Emit(OpCodes.Ldloc, oLight);
+        oil.Emit(OpCodes.Ldc_I4_1); // LightRenderMode.ForcePixel
+        oil.Emit(OpCodes.Callvirt, lightSetRenderModeRef);
+        oil.Emit(OpCodes.Br, oLightNext);
+        oil.Append(oLightAsVert);
         oil.Emit(OpCodes.Ldc_I4_2); // LightRenderMode.ForceVertex
         oil.Emit(OpCodes.Callvirt, lightSetRenderModeRef);
         oil.Append(oLightNext);
@@ -1434,8 +1609,6 @@ internal static class Program
         var goGetLayerRef = mod.ImportReference(goDef.Methods.First(m => m.Name == "get_layer" && m.Parameters.Count == 0));
         var goSetActiveRef = mod.ImportReference(goDef.Methods.First(m => m.Name == "SetActive" && m.Parameters.Count == 1));
         var objGetInstanceIdRef = mod.ImportReference(objDef.Methods.First(m => m.Name == "GetInstanceID" && m.Parameters.Count == 0));
-        var strStartsWithRef = mod.ImportReference(strDef.Methods.First(m =>
-            m.Name == "StartsWith" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
         var mrDef = coreAsm.MainModule.GetType("UnityEngine.MeshRenderer");
         var mrRef = mod.ImportReference(mrDef);
 
@@ -1447,6 +1620,9 @@ internal static class Program
         var psMainRef = mod.ImportReference(psMainDef);
         var psMainGetMaxRef = mod.ImportReference(psMainDef.Methods.First(m => m.Name == "get_maxParticles" && m.Parameters.Count == 0));
         var psMainSetMaxRef = mod.ImportReference(psMainDef.Methods.First(m => m.Name == "set_maxParticles" && m.Parameters.Count == 1));
+        var psrDef = psAsm.MainModule.GetType("UnityEngine.ParticleSystemRenderer");
+        var psrRef = mod.ImportReference(psrDef);
+        var psrGetRenderModeRef = mod.ImportReference(psrDef.Methods.First(m => m.Name == "get_renderMode" && m.Parameters.Count == 0));
 
         var oBounds = new VariableDefinition(boundsRef);
         var oSize = new VariableDefinition(vec3Ref);
@@ -1455,6 +1631,8 @@ internal static class Program
         var oMr = new VariableDefinition(mrRef);
         var oPs = new VariableDefinition(psRef);
         var oPsMain = new VariableDefinition(psMainRef);
+        var oPsr = new VariableDefinition(psrRef);
+        var oIsScene = new VariableDefinition(mod.TypeSystem.Boolean);
         optScene.Body.Variables.Add(oBounds);
         optScene.Body.Variables.Add(oSize);
         optScene.Body.Variables.Add(oLowDecor);
@@ -1462,6 +1640,8 @@ internal static class Program
         optScene.Body.Variables.Add(oMr);
         optScene.Body.Variables.Add(oPs);
         optScene.Body.Variables.Add(oPsMain);
+        optScene.Body.Variables.Add(oPsr);
+        optScene.Body.Variables.Add(oIsScene);
 
         // oLowDecor = (DD_TIER == "low") && (DD_FULL_DECOR != "1")
         var oLowDecorFalse = oil.Create(OpCodes.Ldc_I4_0);
@@ -1676,9 +1856,9 @@ internal static class Program
         oil.Emit(OpCodes.Brfalse, oMrNext);
         oil.Emit(OpCodes.Br, oMrDisableRend);
 
-        // 50% cull: collider-less BushStatic*
+        // 50% cull: collider-less leafPile* (BushStatic is now offline-batched into static chunks)
         oil.Append(oMrCheckBush);
-        oil.Emit(OpCodes.Ldstr, "BushStatic");
+        oil.Emit(OpCodes.Ldstr, "leafPile");
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
         oil.Emit(OpCodes.Brfalse, oMrNext);
         oil.Emit(OpCodes.Ldloc, oMr);
@@ -1708,9 +1888,10 @@ internal static class Program
         oil.Emit(OpCodes.Blt, oMrBody);
         oil.Append(oAfterMr);
 
-        // Pass B: ParticleSystem budget (FindObjectsOfTypeAll + scene.IsValid() catches inactive _FORESTMOTHER_BOSS 60 VineParticles!)
-        // Keep 1/15 VineParticles (4 active on _FORESTMOTHER_BOSS) with maxParticles<=3; SlamParticle<=6; others<=8.
-        // Slashes Job.Worker TransformParticleMeshAnimatedUVs CPU cost on 133-vert 3D Cloud mesh particles by ~70%.
+        // Pass B: ParticleSystem budget (scene + runtime prefab assets!).
+        // Keep scene.IsValid() guard around CompareTag("Player") and VineParticles SetActive(false) so prefab
+        // assets in sharedassets*.assets are never disabled, while capping their 3D-mesh maxParticles <= 6
+        // (kills 626-1,504 KB Cloud mesh vertex buffer spikes in lod2_garden, lod2_forest, redeemer).
         var oAfterPs = oil.Create(OpCodes.Nop);
         var oPsCond = oil.Create(OpCodes.Ldloc, oI);
         var oPsNext = oil.Create(OpCodes.Ldloc, oI);
@@ -1725,10 +1906,14 @@ internal static class Program
         oil.Emit(OpCodes.Br, oPsCond);
 
         var oPsBody = oil.Create(OpCodes.Ldloc, oObjArr);
-        var oPsCapMax = oil.Create(OpCodes.Ldloc, oPs);
+        var oPsNotPlayer = oil.Create(OpCodes.Ldloc, oPs);
+        var oPsCapMax = oil.Create(OpCodes.Ldloc, oIsScene);
         var oPsCap3 = oil.Create(OpCodes.Ldloc, oPs);
         var oPsCheckSlam = oil.Create(OpCodes.Ldloc, oName);
+        var oPsCheckMesh = oil.Create(OpCodes.Ldloc, oPs);
         var oPsCap6 = oil.Create(OpCodes.Ldloc, oPs);
+        var oPsCap12 = oil.Create(OpCodes.Ldloc, oPs);
+        var oPsCap8 = oil.Create(OpCodes.Ldloc, oPs);
         oil.Append(oPsBody);
         oil.Emit(OpCodes.Ldloc, oI);
         oil.Emit(OpCodes.Ldelem_Ref);
@@ -1744,21 +1929,27 @@ internal static class Program
         oil.Emit(OpCodes.Stloc, oScene);
         oil.Emit(OpCodes.Ldloca, oScene);
         oil.Emit(OpCodes.Call, sceneIsValidRef);
-        oil.Emit(OpCodes.Brfalse, oPsNext);
+        oil.Emit(OpCodes.Stloc, oIsScene);
+        oil.Emit(OpCodes.Ldloc, oIsScene);
+        oil.Emit(OpCodes.Brfalse, oPsNotPlayer);
         oil.Emit(OpCodes.Ldloc, oPs);
         oil.Emit(OpCodes.Callvirt, getGoRef);
         oil.Emit(OpCodes.Ldstr, "Player");
         oil.Emit(OpCodes.Callvirt, goCompareTagRef);
         oil.Emit(OpCodes.Brtrue, oPsNext);
-        oil.Emit(OpCodes.Ldloc, oPs);
+        oil.Append(oPsNotPlayer);
         oil.Emit(OpCodes.Callvirt, objGetNameRef);
         oil.Emit(OpCodes.Stloc, oName);
         oil.Emit(OpCodes.Ldloc, oName);
-        oil.Emit(OpCodes.Brfalse, oPsCapMax);
+        oil.Emit(OpCodes.Brfalse, oPsCheckMesh);
+        oil.Emit(OpCodes.Ldloc, oIsScene);
+        oil.Emit(OpCodes.Brfalse, oPsCheckSlam);
+        var oPsCheckSubLeaf = oil.Create(OpCodes.Ldloc, oName);
+        var oPsCheckPollen = oil.Create(OpCodes.Ldloc, oName);
         oil.Emit(OpCodes.Ldloc, oName);
         oil.Emit(OpCodes.Ldstr, "VineParticles");
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
-        oil.Emit(OpCodes.Brfalse, oPsCheckSlam);
+        oil.Emit(OpCodes.Brfalse, oPsCheckSubLeaf);
         oil.Emit(OpCodes.Ldloc, oPs);
         oil.Emit(OpCodes.Call, objGetInstanceIdRef);
         oil.Emit(OpCodes.Ldc_I4, 15); // Keep 1/15 VineParticles (4 active on _FORESTMOTHER_BOSS, 1 per vine)
@@ -1769,6 +1960,29 @@ internal static class Program
         oil.Emit(OpCodes.Ldc_I4_0);
         oil.Emit(OpCodes.Callvirt, goSetActiveRef);
         oil.Emit(OpCodes.Br, oPsNext);
+
+        // SubLeaf (R_Garden LeafPile/Particles/SubLeaf, rate=100): keep 25% capped <= 3
+        oil.Append(oPsCheckSubLeaf);
+        oil.Emit(OpCodes.Ldstr, "SubLeaf");
+        oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+        oil.Emit(OpCodes.Brfalse, oPsCheckPollen);
+        oil.Emit(OpCodes.Ldloc, oPs);
+        oil.Emit(OpCodes.Call, objGetInstanceIdRef);
+        oil.Emit(OpCodes.Ldc_I4_3);
+        oil.Emit(OpCodes.And);
+        oil.Emit(OpCodes.Brfalse, oPsCap3);
+        oil.Emit(OpCodes.Ldloc, oPs);
+        oil.Emit(OpCodes.Callvirt, getGoRef);
+        oil.Emit(OpCodes.Ldc_I4_0);
+        oil.Emit(OpCodes.Callvirt, goSetActiveRef);
+        oil.Emit(OpCodes.Br, oPsNext);
+
+        // AmbientPollen (ROOM_Arena_Forest): cap <= 3
+        oil.Append(oPsCheckPollen);
+        oil.Emit(OpCodes.Ldstr, "AmbientPollen");
+        oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+        oil.Emit(OpCodes.Brtrue, oPsCap3);
+        oil.Emit(OpCodes.Br, oPsCheckSlam);
 
         // Kept VineParticles: cap maxParticles <= 3
         oil.Append(oPsCap3);
@@ -1787,7 +2001,24 @@ internal static class Program
         oil.Append(oPsCheckSlam);
         oil.Emit(OpCodes.Ldstr, "SlamParticle");
         oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+        oil.Emit(OpCodes.Brtrue, oPsCap6);
+
+        // 3D-mesh ParticleSystemRenderer (renderMode == Mesh (4)): cap maxParticles <= 6 (scene & prefabs!)
+        oil.Append(oPsCheckMesh);
+        oil.Emit(OpCodes.Ldtoken, psrRef);
+        oil.Emit(OpCodes.Call, getTypeFromHandleRef);
+        oil.Emit(OpCodes.Callvirt, getCompTypeRef);
+        oil.Emit(OpCodes.Isinst, psrRef);
+        oil.Emit(OpCodes.Stloc, oPsr);
+        oil.Emit(OpCodes.Ldloc, oPsr);
+        oil.Emit(OpCodes.Ldnull);
+        oil.Emit(OpCodes.Call, objNeqRef);
         oil.Emit(OpCodes.Brfalse, oPsCapMax);
+        oil.Emit(OpCodes.Ldloc, oPsr);
+        oil.Emit(OpCodes.Callvirt, psrGetRenderModeRef);
+        oil.Emit(OpCodes.Ldc_I4_4); // ParticleSystemRenderMode.Mesh
+        oil.Emit(OpCodes.Bne_Un, oPsCapMax);
+
         oil.Append(oPsCap6);
         oil.Emit(OpCodes.Callvirt, psGetMainRef);
         oil.Emit(OpCodes.Stloc, oPsMain);
@@ -1800,8 +2031,22 @@ internal static class Program
         oil.Emit(OpCodes.Call, psMainSetMaxRef);
         oil.Emit(OpCodes.Br, oPsNext);
 
-        // All other non-Player ParticleSystems: cap maxParticles <= 8
+        // Non-mesh ParticleSystems: cap scene <= 8, prefabs <= 12
         oil.Append(oPsCapMax);
+        oil.Emit(OpCodes.Brtrue, oPsCap8);
+        oil.Append(oPsCap12);
+        oil.Emit(OpCodes.Callvirt, psGetMainRef);
+        oil.Emit(OpCodes.Stloc, oPsMain);
+        oil.Emit(OpCodes.Ldloca, oPsMain);
+        oil.Emit(OpCodes.Call, psMainGetMaxRef);
+        oil.Emit(OpCodes.Ldc_I4, 12);
+        oil.Emit(OpCodes.Ble, oPsNext);
+        oil.Emit(OpCodes.Ldloca, oPsMain);
+        oil.Emit(OpCodes.Ldc_I4, 12);
+        oil.Emit(OpCodes.Call, psMainSetMaxRef);
+        oil.Emit(OpCodes.Br, oPsNext);
+
+        oil.Append(oPsCap8);
         oil.Emit(OpCodes.Callvirt, psGetMainRef);
         oil.Emit(OpCodes.Stloc, oPsMain);
         oil.Emit(OpCodes.Ldloca, oPsMain);
@@ -2135,14 +2380,46 @@ internal static class Program
         oil.Emit(OpCodes.Ldnull);
         oil.Emit(OpCodes.Call, objNeqRef);
         oil.Emit(OpCodes.Brtrue, oAllAnimNext);
+        // Disable dead controller-less ladder_piece Animators (393 active in level22!)
+        var oAnimNotLadder = oil.Create(OpCodes.Ldloc, oAnim);
         oil.Emit(OpCodes.Ldloc, oAnim);
+        oil.Emit(OpCodes.Callvirt, getAnimCtrlRef);
+        oil.Emit(OpCodes.Ldnull);
+        oil.Emit(OpCodes.Call, objEqRef);
+        oil.Emit(OpCodes.Brfalse, oAnimNotLadder);
+        oil.Emit(OpCodes.Ldloc, oAnim);
+        oil.Emit(OpCodes.Callvirt, objGetNameRef);
+        oil.Emit(OpCodes.Stloc, oName);
+        oil.Emit(OpCodes.Ldloc, oName);
+        oil.Emit(OpCodes.Brfalse, oAnimNotLadder);
+        oil.Emit(OpCodes.Ldloc, oName);
+        oil.Emit(OpCodes.Ldstr, "ladder_piece");
+        oil.Emit(OpCodes.Callvirt, strStartsWithRef);
+        oil.Emit(OpCodes.Brfalse, oAnimNotLadder);
+        oil.Emit(OpCodes.Ldloc, oAnim);
+        oil.Emit(OpCodes.Ldc_I4_0);
+        oil.Emit(OpCodes.Callvirt, behSetEnabledRef);
+        oil.Emit(OpCodes.Br, oAllAnimNext);
+        // CullCompletely for Animators with SMR children or wind-plant scripts (GraveyardPoppy, etc.)
+        var oAnimDoCull = oil.Create(OpCodes.Ldloc, oAnim);
+        oil.Append(oAnimNotLadder);
         oil.Emit(OpCodes.Ldtoken, smrRef);
         oil.Emit(OpCodes.Call, getTypeFromHandleRef);
         oil.Emit(OpCodes.Callvirt, getCompInChildSingleRef);
         oil.Emit(OpCodes.Ldnull);
-        oil.Emit(OpCodes.Call, objEqRef);
-        oil.Emit(OpCodes.Brtrue, oAllAnimNext);
-        oil.Emit(OpCodes.Ldloc, oAnim);
+        oil.Emit(OpCodes.Call, objNeqRef);
+        oil.Emit(OpCodes.Brtrue, oAnimDoCull);
+        foreach (string wComp in new[] { "CardinalWindObject", "WindObject", "BushWobble" })
+        {
+            oil.Emit(OpCodes.Ldloc, oAnim);
+            oil.Emit(OpCodes.Ldstr, wComp);
+            oil.Emit(OpCodes.Callvirt, getCompStrRef);
+            oil.Emit(OpCodes.Ldnull);
+            oil.Emit(OpCodes.Call, objNeqRef);
+            oil.Emit(OpCodes.Brtrue, oAnimDoCull);
+        }
+        oil.Emit(OpCodes.Br, oAllAnimNext);
+        oil.Append(oAnimDoCull);
         oil.Emit(OpCodes.Ldc_I4_2); // AnimatorCullingMode.CullCompletely
         oil.Emit(OpCodes.Callvirt, setAnimCullRef);
         oil.Append(oAllAnimNext);
@@ -2156,9 +2433,316 @@ internal static class Program
         oil.Emit(OpCodes.Blt, oAllAnimBody);
         oil.Append(oAfterAllAnim);
 
+        // Inject RestoreAnimatorTree(Object) & RestoreDirectorAnimators() so Timeline / Cutscene
+        // Animators (both hierarchy children and external PlayableDirector scene bindings) are never
+        // left in CullCompletely / CullUpdateTransforms mode (prevents Unity 2019.4 PlayableGraph stalls).
+        var goGetCompsInChildBoolRef = mod.ImportReference(goDef.Methods.First(m =>
+            m.Name == "GetComponentsInChildren" && m.Parameters.Count == 2 &&
+            m.Parameters[0].ParameterType.FullName == "System.Type" &&
+            m.Parameters[1].ParameterType.FullName == "System.Boolean"));
+        var compRef = mod.ImportReference(compDef);
+        var goRef = mod.ImportReference(goDef);
+
+        var restoreTree = new MethodDefinition(
+            "RestoreAnimatorTree",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        restoreTree.Parameters.Add(new ParameterDefinition("target", ParameterAttributes.None, objRef));
+        restoreTree.Body.InitLocals = true;
+        var rtAnim = new VariableDefinition(animRef);
+        var rtGo = new VariableDefinition(goRef);
+        var rtComp = new VariableDefinition(compRef);
+        var rtArr = new VariableDefinition(new ArrayType(compRef));
+        var rtIdx = new VariableDefinition(mod.TypeSystem.Int32);
+        restoreTree.Body.Variables.Add(rtAnim);
+        restoreTree.Body.Variables.Add(rtGo);
+        restoreTree.Body.Variables.Add(rtComp);
+        restoreTree.Body.Variables.Add(rtArr);
+        restoreTree.Body.Variables.Add(rtIdx);
+        var rtil = restoreTree.Body.GetILProcessor();
+        var rtRet = rtil.Create(OpCodes.Ret);
+        var rtCheckGo = rtil.Create(OpCodes.Ldarg_0);
+        var rtHaveGo = rtil.Create(OpCodes.Ldloc, rtGo);
+        var rtLoopCond = rtil.Create(OpCodes.Ldloc, rtIdx);
+        var rtLoopNext = rtil.Create(OpCodes.Ldloc, rtIdx);
+
+        rtil.Emit(OpCodes.Ldarg_0);
+        rtil.Emit(OpCodes.Ldnull);
+        rtil.Emit(OpCodes.Call, objEqRef);
+        rtil.Emit(OpCodes.Brtrue, rtRet);
+
+        rtil.Emit(OpCodes.Ldarg_0);
+        rtil.Emit(OpCodes.Isinst, animRef);
+        rtil.Emit(OpCodes.Stloc, rtAnim);
+        rtil.Emit(OpCodes.Ldloc, rtAnim);
+        rtil.Emit(OpCodes.Ldnull);
+        rtil.Emit(OpCodes.Call, objEqRef);
+        rtil.Emit(OpCodes.Brtrue, rtCheckGo);
+        rtil.Emit(OpCodes.Ldloc, rtAnim);
+        rtil.Emit(OpCodes.Ldc_I4_0); // AnimatorCullingMode.AlwaysAnimate
+        rtil.Emit(OpCodes.Callvirt, setAnimCullRef);
+        rtil.Emit(OpCodes.Ret);
+
+        rtil.Append(rtCheckGo);
+        rtil.Emit(OpCodes.Isinst, goRef);
+        rtil.Emit(OpCodes.Stloc, rtGo);
+        rtil.Emit(OpCodes.Ldloc, rtGo);
+        rtil.Emit(OpCodes.Ldnull);
+        rtil.Emit(OpCodes.Call, objNeqRef);
+        rtil.Emit(OpCodes.Brtrue, rtHaveGo);
+        rtil.Emit(OpCodes.Ldarg_0);
+        rtil.Emit(OpCodes.Isinst, compRef);
+        rtil.Emit(OpCodes.Stloc, rtComp);
+        rtil.Emit(OpCodes.Ldloc, rtComp);
+        rtil.Emit(OpCodes.Ldnull);
+        rtil.Emit(OpCodes.Call, objEqRef);
+        rtil.Emit(OpCodes.Brtrue, rtRet);
+        rtil.Emit(OpCodes.Ldloc, rtComp);
+        rtil.Emit(OpCodes.Callvirt, getGoRef);
+        rtil.Emit(OpCodes.Stloc, rtGo);
+
+        rtil.Append(rtHaveGo);
+        rtil.Emit(OpCodes.Ldnull);
+        rtil.Emit(OpCodes.Call, objEqRef);
+        rtil.Emit(OpCodes.Brtrue, rtRet);
+        rtil.Emit(OpCodes.Ldloc, rtGo);
+        rtil.Emit(OpCodes.Ldtoken, animRef);
+        rtil.Emit(OpCodes.Call, getTypeFromHandleRef);
+        rtil.Emit(OpCodes.Ldc_I4_1); // includeInactive = true
+        rtil.Emit(OpCodes.Callvirt, goGetCompsInChildBoolRef);
+        rtil.Emit(OpCodes.Stloc, rtArr);
+        rtil.Emit(OpCodes.Ldloc, rtArr);
+        rtil.Emit(OpCodes.Brfalse, rtRet);
+        rtil.Emit(OpCodes.Ldc_I4_0);
+        rtil.Emit(OpCodes.Stloc, rtIdx);
+        rtil.Emit(OpCodes.Br, rtLoopCond);
+
+        var rtLoopBody = rtil.Create(OpCodes.Ldloc, rtArr);
+        rtil.Append(rtLoopBody);
+        rtil.Emit(OpCodes.Ldloc, rtIdx);
+        rtil.Emit(OpCodes.Ldelem_Ref);
+        rtil.Emit(OpCodes.Isinst, animRef);
+        rtil.Emit(OpCodes.Stloc, rtAnim);
+        rtil.Emit(OpCodes.Ldloc, rtAnim);
+        rtil.Emit(OpCodes.Ldnull);
+        rtil.Emit(OpCodes.Call, objEqRef);
+        rtil.Emit(OpCodes.Brtrue, rtLoopNext);
+        rtil.Emit(OpCodes.Ldloc, rtAnim);
+        rtil.Emit(OpCodes.Ldc_I4_0); // AnimatorCullingMode.AlwaysAnimate
+        rtil.Emit(OpCodes.Callvirt, setAnimCullRef);
+
+        rtil.Append(rtLoopNext);
+        rtil.Emit(OpCodes.Ldc_I4_1);
+        rtil.Emit(OpCodes.Add);
+        rtil.Emit(OpCodes.Stloc, rtIdx);
+        rtil.Append(rtLoopCond);
+        rtil.Emit(OpCodes.Ldloc, rtArr);
+        rtil.Emit(OpCodes.Ldlen);
+        rtil.Emit(OpCodes.Conv_I4);
+        rtil.Emit(OpCodes.Blt, rtLoopBody);
+        rtil.Append(rtRet);
+        WidenShortBranches(restoreTree.Body);
+        rtType.Methods.Add(restoreTree);
+
+        var pdDef = dirAsm.MainModule.GetType("UnityEngine.Playables.PlayableDirector");
+        var pdRef = mod.ImportReference(pdDef);
+        var pdGetAssetRef = mod.ImportReference(pdDef.Methods.First(m => m.Name == "get_playableAsset" && m.Parameters.Count == 0));
+        var pdGetBindingRef = mod.ImportReference(pdDef.Methods.First(m => m.Name == "GetGenericBinding" && m.Parameters.Count == 1));
+        var pdGetPlayOnAwakeRef = mod.ImportReference(pdDef.Methods.First(m => m.Name == "get_playOnAwake" && m.Parameters.Count == 0));
+        var pdGetStateRef = mod.ImportReference(pdDef.Methods.First(m => m.Name == "get_state" && m.Parameters.Count == 0));
+        var paDef = coreAsm.MainModule.GetType("UnityEngine.Playables.PlayableAsset");
+        var paRef = mod.ImportReference(paDef);
+        var paGetOutputsRef = mod.ImportReference(paDef.Methods.First(m => m.Name == "get_outputs" && m.Parameters.Count == 0));
+        var pbDef = coreAsm.MainModule.GetType("UnityEngine.Playables.PlayableBinding");
+        var pbRef = mod.ImportReference(pbDef);
+        var pbGetSrcRef = mod.ImportReference(pbDef.Methods.First(m => m.Name == "get_sourceObject" && m.Parameters.Count == 0));
+        var ienumDef = mscorlibAsm.MainModule.GetType("System.Collections.IEnumerable");
+        var ienumGetEnumRef = mod.ImportReference(ienumDef.Methods.First(m => m.Name == "GetEnumerator" && m.Parameters.Count == 0));
+        var ienmDef = mscorlibAsm.MainModule.GetType("System.Collections.IEnumerator");
+        var ienmRef = mod.ImportReference(ienmDef);
+        var ienmMoveNextRef = mod.ImportReference(ienmDef.Methods.First(m => m.Name == "MoveNext" && m.Parameters.Count == 0));
+        var ienmGetCurrentRef = mod.ImportReference(ienmDef.Methods.First(m => m.Name == "get_Current" && m.Parameters.Count == 0));
+        var idispDef = mscorlibAsm.MainModule.GetType("System.IDisposable");
+        var idispRef = mod.ImportReference(idispDef);
+        var idispDisposeRef = mod.ImportReference(idispDef.Methods.First(m => m.Name == "Dispose" && m.Parameters.Count == 0));
+
+        // RestoreDirector(PlayableDirector pd): restore hierarchy + external bindings lazily on Play() or when playOnAwake/Playing
+        var restoreDir = new MethodDefinition(
+            "RestoreDirector",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        restoreDir.Parameters.Add(new ParameterDefinition("pd", ParameterAttributes.None, pdRef));
+        restoreDir.Body.InitLocals = true;
+        var rddAsset = new VariableDefinition(paRef);
+        var rddOutputs = new VariableDefinition(mod.ImportReference(ienumDef));
+        var rddEn = new VariableDefinition(ienmRef);
+        var rddCur = new VariableDefinition(mod.TypeSystem.Object);
+        var rddPb = new VariableDefinition(pbRef);
+        var rddSrc = new VariableDefinition(objRef);
+        var rddDisp = new VariableDefinition(idispRef);
+        restoreDir.Body.Variables.Add(rddAsset);
+        restoreDir.Body.Variables.Add(rddOutputs);
+        restoreDir.Body.Variables.Add(rddEn);
+        restoreDir.Body.Variables.Add(rddCur);
+        restoreDir.Body.Variables.Add(rddPb);
+        restoreDir.Body.Variables.Add(rddSrc);
+        restoreDir.Body.Variables.Add(rddDisp);
+        var rdi = restoreDir.Body.GetILProcessor();
+        var rddRet = rdi.Create(OpCodes.Ret);
+
+        rdi.Emit(OpCodes.Ldarg_0);
+        rdi.Emit(OpCodes.Ldnull);
+        rdi.Emit(OpCodes.Call, objEqRef);
+        rdi.Emit(OpCodes.Brtrue, rddRet);
+
+        // 1) Restore all Animators inside the PlayableDirector hierarchy (incl. inactive)
+        rdi.Emit(OpCodes.Ldarg_0);
+        rdi.Emit(OpCodes.Call, restoreTree);
+
+        // 2) Restore all external bound Animators / GameObjects from playableAsset.outputs
+        rdi.Emit(OpCodes.Ldarg_0);
+        rdi.Emit(OpCodes.Callvirt, pdGetAssetRef);
+        rdi.Emit(OpCodes.Stloc, rddAsset);
+        rdi.Emit(OpCodes.Ldloc, rddAsset);
+        rdi.Emit(OpCodes.Ldnull);
+        rdi.Emit(OpCodes.Call, objEqRef);
+        rdi.Emit(OpCodes.Brtrue, rddRet);
+        rdi.Emit(OpCodes.Ldloc, rddAsset);
+        rdi.Emit(OpCodes.Callvirt, paGetOutputsRef);
+        rdi.Emit(OpCodes.Stloc, rddOutputs);
+        rdi.Emit(OpCodes.Ldloc, rddOutputs);
+        rdi.Emit(OpCodes.Brfalse, rddRet);
+        rdi.Emit(OpCodes.Ldloc, rddOutputs);
+        rdi.Emit(OpCodes.Callvirt, ienumGetEnumRef);
+        rdi.Emit(OpCodes.Stloc, rddEn);
+        rdi.Emit(OpCodes.Ldloc, rddEn);
+        rdi.Emit(OpCodes.Brfalse, rddRet);
+
+        var enCond = rdi.Create(OpCodes.Ldloc, rddEn);
+        var enBody = rdi.Create(OpCodes.Ldloc, rddEn);
+        var tryStart = rdi.Create(OpCodes.Br, enCond);
+        rdi.Append(tryStart);
+        rdi.Append(enBody);
+        rdi.Emit(OpCodes.Callvirt, ienmGetCurrentRef);
+        rdi.Emit(OpCodes.Stloc, rddCur);
+        rdi.Emit(OpCodes.Ldloc, rddCur);
+        rdi.Emit(OpCodes.Brfalse, enCond);
+        rdi.Emit(OpCodes.Ldloc, rddCur);
+        rdi.Emit(OpCodes.Unbox_Any, pbRef);
+        rdi.Emit(OpCodes.Stloc, rddPb);
+        rdi.Emit(OpCodes.Ldloca, rddPb);
+        rdi.Emit(OpCodes.Call, pbGetSrcRef);
+        rdi.Emit(OpCodes.Stloc, rddSrc);
+        rdi.Emit(OpCodes.Ldloc, rddSrc);
+        rdi.Emit(OpCodes.Ldnull);
+        rdi.Emit(OpCodes.Call, objEqRef);
+        rdi.Emit(OpCodes.Brtrue, enCond);
+        rdi.Emit(OpCodes.Ldarg_0);
+        rdi.Emit(OpCodes.Ldloc, rddSrc);
+        rdi.Emit(OpCodes.Callvirt, pdGetBindingRef);
+        rdi.Emit(OpCodes.Call, restoreTree);
+        rdi.Append(enCond);
+        rdi.Emit(OpCodes.Callvirt, ienmMoveNextRef);
+        rdi.Emit(OpCodes.Brtrue, enBody);
+        rdi.Emit(OpCodes.Leave, rddRet);
+
+        var finallyStart = rdi.Create(OpCodes.Ldloc, rddEn);
+        var finallyEnd = rdi.Create(OpCodes.Endfinally);
+        rdi.Append(finallyStart);
+        rdi.Emit(OpCodes.Isinst, idispRef);
+        rdi.Emit(OpCodes.Stloc, rddDisp);
+        rdi.Emit(OpCodes.Ldloc, rddDisp);
+        rdi.Emit(OpCodes.Brfalse, finallyEnd);
+        rdi.Emit(OpCodes.Ldloc, rddDisp);
+        rdi.Emit(OpCodes.Callvirt, idispDisposeRef);
+        rdi.Append(finallyEnd);
+
+        restoreDir.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally)
+        {
+            TryStart = tryStart,
+            TryEnd = finallyStart,
+            HandlerStart = finallyStart,
+            HandlerEnd = rddRet,
+        });
+
+        rdi.Append(rddRet);
+        WidenShortBranches(restoreDir.Body);
+        rtType.Methods.Add(restoreDir);
+
+        // Lazy RestoreDirectorAnimators(): only restore directors that are playOnAwake or currently Playing (1)
+        // so idle cutscenes (24 PlayableDirectors / 330 bindings in level22) stay CullCompletely until Play()!
+        var restoreDirs = new MethodDefinition(
+            "RestoreDirectorAnimators",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        restoreDirs.Body.InitLocals = true;
+        var rdArr = new VariableDefinition(new ArrayType(objRef));
+        var rdI = new VariableDefinition(mod.TypeSystem.Int32);
+        var rdPd = new VariableDefinition(pdRef);
+        var rdScene = new VariableDefinition(sceneRef);
+        restoreDirs.Body.Variables.Add(rdArr);
+        restoreDirs.Body.Variables.Add(rdI);
+        restoreDirs.Body.Variables.Add(rdPd);
+        restoreDirs.Body.Variables.Add(rdScene);
+        var rdil = restoreDirs.Body.GetILProcessor();
+        var rdRet = rdil.Create(OpCodes.Ret);
+        var rdCond = rdil.Create(OpCodes.Ldloc, rdI);
+        var rdNext = rdil.Create(OpCodes.Ldloc, rdI);
+        var rdDoRestore = rdil.Create(OpCodes.Ldloc, rdPd);
+
+        rdil.Emit(OpCodes.Ldtoken, pdRef);
+        rdil.Emit(OpCodes.Call, getTypeFromHandleRef);
+        rdil.Emit(OpCodes.Call, findAllRef);
+        rdil.Emit(OpCodes.Stloc, rdArr);
+        rdil.Emit(OpCodes.Ldloc, rdArr);
+        rdil.Emit(OpCodes.Brfalse, rdRet);
+        rdil.Emit(OpCodes.Ldc_I4_0);
+        rdil.Emit(OpCodes.Stloc, rdI);
+        rdil.Emit(OpCodes.Br, rdCond);
+
+        var rdBody = rdil.Create(OpCodes.Ldloc, rdArr);
+        rdil.Append(rdBody);
+        rdil.Emit(OpCodes.Ldloc, rdI);
+        rdil.Emit(OpCodes.Ldelem_Ref);
+        rdil.Emit(OpCodes.Isinst, pdRef);
+        rdil.Emit(OpCodes.Stloc, rdPd);
+        rdil.Emit(OpCodes.Ldloc, rdPd);
+        rdil.Emit(OpCodes.Ldnull);
+        rdil.Emit(OpCodes.Call, objEqRef);
+        rdil.Emit(OpCodes.Brtrue, rdNext);
+        rdil.Emit(OpCodes.Ldloc, rdPd);
+        rdil.Emit(OpCodes.Callvirt, getGoRef);
+        rdil.Emit(OpCodes.Callvirt, goGetSceneRef);
+        rdil.Emit(OpCodes.Stloc, rdScene);
+        rdil.Emit(OpCodes.Ldloca, rdScene);
+        rdil.Emit(OpCodes.Call, sceneIsValidRef);
+        rdil.Emit(OpCodes.Brfalse, rdNext);
+        rdil.Emit(OpCodes.Ldloc, rdPd);
+        rdil.Emit(OpCodes.Callvirt, pdGetPlayOnAwakeRef);
+        rdil.Emit(OpCodes.Brtrue, rdDoRestore);
+        rdil.Emit(OpCodes.Ldloc, rdPd);
+        rdil.Emit(OpCodes.Callvirt, pdGetStateRef);
+        rdil.Emit(OpCodes.Ldc_I4_1); // PlayState.Playing
+        rdil.Emit(OpCodes.Bne_Un, rdNext);
+        rdil.Append(rdDoRestore);
+        rdil.Emit(OpCodes.Call, restoreDir);
+
+        rdil.Append(rdNext);
+        rdil.Emit(OpCodes.Ldc_I4_1);
+        rdil.Emit(OpCodes.Add);
+        rdil.Emit(OpCodes.Stloc, rdI);
+        rdil.Append(rdCond);
+        rdil.Emit(OpCodes.Ldloc, rdArr);
+        rdil.Emit(OpCodes.Ldlen);
+        rdil.Emit(OpCodes.Conv_I4);
+        rdil.Emit(OpCodes.Blt, rdBody);
+        rdil.Append(rdRet);
+        WidenShortBranches(restoreDirs.Body);
+        rtType.Methods.Add(restoreDirs);
+
         if (npcAnimDef != null && npcAnimField != null)
         {
-            var oDone = oil.Create(OpCodes.Ret);
+            var oDone = oil.Create(OpCodes.Call, restoreDirs);
             var oNpcCond = oil.Create(OpCodes.Ldloc, oI);
             var oNpcNext = oil.Create(OpCodes.Ldloc, oI);
             oil.Emit(OpCodes.Ldtoken, npcAnimDef);
@@ -2211,9 +2795,11 @@ internal static class Program
             oil.Emit(OpCodes.Conv_I4);
             oil.Emit(OpCodes.Blt, oNpcBody);
             oil.Append(oDone);
+            oil.Emit(OpCodes.Ret);
         }
         else
         {
+            oil.Emit(OpCodes.Call, restoreDirs);
             oil.Emit(OpCodes.Ret);
         }
         WidenShortBranches(optScene.Body);
@@ -2446,8 +3032,411 @@ internal static class Program
         sil.Emit(OpCodes.Ret);
         rtType.Methods.Add(settled);
 
+        // Redeemer Combat Focus Mode: pause off-arena MainRoom/_CONTENTS subtrees & intro cutscene
+        // during the locked balcony fight on non-high tiers (0 cross-refs from _REDEEMER_STUFF).
+        var goFindRef = mod.ImportReference(goDef.Methods.First(m => m.Name == "Find" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
+        var goGetActiveSelfRef = mod.ImportReference(goDef.Methods.First(m => m.Name == "get_activeSelf" && m.Parameters.Count == 0));
+        var transFindRef = mod.ImportReference(transDef.Methods.First(m => m.Name == "Find" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
+        var transGetChildCountRef = mod.ImportReference(transDef.Methods.First(m => m.Name == "get_childCount" && m.Parameters.Count == 0));
+        var transGetChildRef = mod.ImportReference(transDef.Methods.First(m => m.Name == "GetChild" && m.Parameters.Count == 1));
+
+        var redPausedField = new FieldDefinition("_redeemerPaused", FieldAttributes.Private | FieldAttributes.Static, new ArrayType(goRef));
+        var redPausedCountField = new FieldDefinition("_redeemerPausedCount", FieldAttributes.Private | FieldAttributes.Static, mod.TypeSystem.Int32);
+        var redFocusActiveField = new FieldDefinition("_redeemerFocusActive", FieldAttributes.Private | FieldAttributes.Static, mod.TypeSystem.Boolean);
+        rtType.Fields.Add(redPausedField);
+        rtType.Fields.Add(redPausedCountField);
+        rtType.Fields.Add(redFocusActiveField);
+
+        var clearRedFocus = new MethodDefinition(
+            "ClearRedeemerFocusState",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        {
+            var cril = clearRedFocus.Body.GetILProcessor();
+            cril.Emit(OpCodes.Ldc_I4_0);
+            cril.Emit(OpCodes.Stsfld, redFocusActiveField);
+            cril.Emit(OpCodes.Ldc_I4_0);
+            cril.Emit(OpCodes.Stsfld, redPausedCountField);
+            cril.Emit(OpCodes.Ldnull);
+            cril.Emit(OpCodes.Stsfld, redPausedField);
+            cril.Emit(OpCodes.Ret);
+        }
+        rtType.Methods.Add(clearRedFocus);
+
+        oClearPlaceholder.OpCode = OpCodes.Call;
+        oClearPlaceholder.Operand = clearRedFocus;
+
+        var enterRedFocus = new MethodDefinition(
+            "EnterRedeemerFocus",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        enterRedFocus.Body.InitLocals = true;
+        {
+            var sceneMgrDef = coreAsm.MainModule.GetType("UnityEngine.SceneManagement.SceneManager");
+            var getActiveSceneRef = mod.ImportReference(sceneMgrDef.Methods.First(m => m.Name == "GetActiveScene" && m.Parameters.Count == 0));
+            var sceneGetRootsRef = mod.ImportReference(sceneDef.Methods.First(m => m.Name == "GetRootGameObjects" && m.Parameters.Count == 0));
+
+            var vMain = new VariableDefinition(goRef);
+            var vContents = new VariableDefinition(transRef);
+            var vChildCount = new VariableDefinition(mod.TypeSystem.Int32);
+            var vIdx = new VariableDefinition(mod.TypeSystem.Int32);
+            var vChild = new VariableDefinition(goRef);
+            var vName = new VariableDefinition(mod.TypeSystem.String);
+            var vIntro = new VariableDefinition(goRef);
+            var vCnt = new VariableDefinition(mod.TypeSystem.Int32);
+            var vScene = new VariableDefinition(sceneRef);
+            var vRoots = new VariableDefinition(new ArrayType(goRef));
+            var vLc = new VariableDefinition(transRef);
+            enterRedFocus.Body.Variables.Add(vMain);
+            enterRedFocus.Body.Variables.Add(vContents);
+            enterRedFocus.Body.Variables.Add(vChildCount);
+            enterRedFocus.Body.Variables.Add(vIdx);
+            enterRedFocus.Body.Variables.Add(vChild);
+            enterRedFocus.Body.Variables.Add(vName);
+            enterRedFocus.Body.Variables.Add(vIntro);
+            enterRedFocus.Body.Variables.Add(vCnt);
+            enterRedFocus.Body.Variables.Add(vScene);
+            enterRedFocus.Body.Variables.Add(vRoots);
+            enterRedFocus.Body.Variables.Add(vLc);
+
+            var eril = enterRedFocus.Body.GetILProcessor();
+            var eRet = eril.Create(OpCodes.Ret);
+            var eFindMain = eril.Create(OpCodes.Ldstr, "MainRoom");
+            var eCheckLc = eril.Create(OpCodes.Ldloc, vContents);
+            var eCheckIntro = eril.Create(OpCodes.Ldstr, "_REDEEMER_STUFF/CUTSCENE_RedeemerIntro");
+
+            // if (IsHighTier() || _redeemerFocusActive) return;
+            eril.Emit(OpCodes.Call, isHigh);
+            eril.Emit(OpCodes.Brtrue, eRet);
+            eril.Emit(OpCodes.Ldsfld, redFocusActiveField);
+            eril.Emit(OpCodes.Brtrue, eRet);
+
+            // _redeemerPaused = new GameObject[256]; _redeemerPausedCount = 0; _redeemerFocusActive = true;
+            eril.Emit(OpCodes.Ldc_I4, 256);
+            eril.Emit(OpCodes.Newarr, goRef);
+            eril.Emit(OpCodes.Stsfld, redPausedField);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Stsfld, redPausedCountField);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Stsfld, redFocusActiveField);
+
+            // 1) Pause all active root R_* rooms (~8,140 GOs, 0 cross-refs from _REDEEMER_STUFF)
+            eril.Emit(OpCodes.Call, getActiveSceneRef);
+            eril.Emit(OpCodes.Stloc, vScene);
+            eril.Emit(OpCodes.Ldloca, vScene);
+            eril.Emit(OpCodes.Call, sceneGetRootsRef);
+            eril.Emit(OpCodes.Stloc, vRoots);
+            eril.Emit(OpCodes.Ldloc, vRoots);
+            eril.Emit(OpCodes.Brfalse, eFindMain);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Stloc, vIdx);
+            var rCond = eril.Create(OpCodes.Ldloc, vIdx);
+            var rNext = eril.Create(OpCodes.Ldloc, vIdx);
+            eril.Emit(OpCodes.Br, rCond);
+            var rBody = eril.Create(OpCodes.Ldloc, vRoots);
+            eril.Append(rBody);
+            eril.Emit(OpCodes.Ldloc, vIdx);
+            eril.Emit(OpCodes.Ldelem_Ref);
+            eril.Emit(OpCodes.Stloc, vChild);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, rNext);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Callvirt, goGetActiveSelfRef);
+            eril.Emit(OpCodes.Brfalse, rNext);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Callvirt, objGetNameRef);
+            eril.Emit(OpCodes.Stloc, vName);
+            eril.Emit(OpCodes.Ldloc, vName);
+            eril.Emit(OpCodes.Brfalse, rNext);
+            eril.Emit(OpCodes.Ldloc, vName);
+            eril.Emit(OpCodes.Ldstr, "R_");
+            eril.Emit(OpCodes.Callvirt, strStartsWithRef);
+            eril.Emit(OpCodes.Brfalse, rNext);
+            eril.Emit(OpCodes.Ldsfld, redPausedCountField);
+            eril.Emit(OpCodes.Stloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4, 256);
+            eril.Emit(OpCodes.Bge, rNext);
+            eril.Emit(OpCodes.Ldsfld, redPausedField);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Stelem_Ref);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stsfld, redPausedCountField);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Callvirt, goSetActiveRef);
+            eril.Append(rNext);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stloc, vIdx);
+            eril.Append(rCond);
+            eril.Emit(OpCodes.Ldloc, vRoots);
+            eril.Emit(OpCodes.Ldlen);
+            eril.Emit(OpCodes.Conv_I4);
+            eril.Emit(OpCodes.Blt, rBody);
+
+            // 2) MainRoom/_CONTENTS: pause every active child NOT in the balcony whitelist (~12,000 GOs)
+            eril.Append(eFindMain);
+            eril.Emit(OpCodes.Call, goFindRef);
+            eril.Emit(OpCodes.Stloc, vMain);
+            eril.Emit(OpCodes.Ldloc, vMain);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, eCheckIntro);
+
+            eril.Emit(OpCodes.Ldloc, vMain);
+            eril.Emit(OpCodes.Callvirt, getTransformRef);
+            eril.Emit(OpCodes.Ldstr, "_CONTENTS");
+            eril.Emit(OpCodes.Callvirt, transFindRef);
+            eril.Emit(OpCodes.Stloc, vContents);
+            eril.Emit(OpCodes.Ldloc, vContents);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, eCheckIntro);
+
+            eril.Emit(OpCodes.Ldloc, vContents);
+            eril.Emit(OpCodes.Callvirt, transGetChildCountRef);
+            eril.Emit(OpCodes.Stloc, vChildCount);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Stloc, vIdx);
+            var eLoopCond = eril.Create(OpCodes.Ldloc, vIdx);
+            var eLoopNext = eril.Create(OpCodes.Ldloc, vIdx);
+            eril.Emit(OpCodes.Br, eLoopCond);
+
+            var eLoopBody = eril.Create(OpCodes.Ldloc, vContents);
+            eril.Append(eLoopBody);
+            eril.Emit(OpCodes.Ldloc, vIdx);
+            eril.Emit(OpCodes.Callvirt, transGetChildRef);
+            eril.Emit(OpCodes.Callvirt, getGoRef);
+            eril.Emit(OpCodes.Stloc, vChild);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, eLoopNext);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Callvirt, goGetActiveSelfRef);
+            eril.Emit(OpCodes.Brfalse, eLoopNext);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Callvirt, objGetNameRef);
+            eril.Emit(OpCodes.Stloc, vName);
+            eril.Emit(OpCodes.Ldloc, vName);
+            eril.Emit(OpCodes.Brfalse, eLoopNext);
+
+            foreach (string keep in new[]
+            {
+                "LevelChunks", "Probuilder", "BG", "LIGHT_MAIN", "Light_Main_WithCookie",
+                "AlwaysOnForCutscene", "SafetyCollider", "floor (1)",
+                "Collider_CanyonEdge1", "Collider_CanyonEdge2", "Collider_CanyonEdge3", "RockEdgeCollider",
+            })
+            {
+                eril.Emit(OpCodes.Ldloc, vName);
+                eril.Emit(OpCodes.Ldstr, keep);
+                eril.Emit(OpCodes.Call, strEqRef);
+                eril.Emit(OpCodes.Brtrue, eLoopNext);
+            }
+
+            eril.Emit(OpCodes.Ldsfld, redPausedCountField);
+            eril.Emit(OpCodes.Stloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4, 256);
+            eril.Emit(OpCodes.Bge, eLoopNext);
+            eril.Emit(OpCodes.Ldsfld, redPausedField);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Stelem_Ref);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stsfld, redPausedCountField);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Callvirt, goSetActiveRef);
+
+            eril.Append(eLoopNext);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stloc, vIdx);
+            eril.Append(eLoopCond);
+            eril.Emit(OpCodes.Ldloc, vChildCount);
+            eril.Emit(OpCodes.Blt, eLoopBody);
+
+            // 3) MainRoom/_CONTENTS/LevelChunks: keep ONLY chunks 13, 14, 19, 20 (~21,000 GOs paused)
+            eril.Append(eCheckLc);
+            eril.Emit(OpCodes.Ldstr, "LevelChunks");
+            eril.Emit(OpCodes.Callvirt, transFindRef);
+            eril.Emit(OpCodes.Stloc, vLc);
+            eril.Emit(OpCodes.Ldloc, vLc);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, eCheckIntro);
+
+            eril.Emit(OpCodes.Ldloc, vLc);
+            eril.Emit(OpCodes.Callvirt, transGetChildCountRef);
+            eril.Emit(OpCodes.Stloc, vChildCount);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Stloc, vIdx);
+            var lcCond = eril.Create(OpCodes.Ldloc, vIdx);
+            var lcNext = eril.Create(OpCodes.Ldloc, vIdx);
+            eril.Emit(OpCodes.Br, lcCond);
+
+            var lcBody = eril.Create(OpCodes.Ldloc, vLc);
+            eril.Append(lcBody);
+            eril.Emit(OpCodes.Ldloc, vIdx);
+            eril.Emit(OpCodes.Callvirt, transGetChildRef);
+            eril.Emit(OpCodes.Callvirt, getGoRef);
+            eril.Emit(OpCodes.Stloc, vChild);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, lcNext);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Callvirt, goGetActiveSelfRef);
+            eril.Emit(OpCodes.Brfalse, lcNext);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Callvirt, objGetNameRef);
+            eril.Emit(OpCodes.Stloc, vName);
+            eril.Emit(OpCodes.Ldloc, vName);
+            eril.Emit(OpCodes.Brfalse, lcNext);
+
+            foreach (string keepChunk in new[] { "13", "14", "19", "20" })
+            {
+                eril.Emit(OpCodes.Ldloc, vName);
+                eril.Emit(OpCodes.Ldstr, keepChunk);
+                eril.Emit(OpCodes.Call, strEqRef);
+                eril.Emit(OpCodes.Brtrue, lcNext);
+            }
+
+            eril.Emit(OpCodes.Ldsfld, redPausedCountField);
+            eril.Emit(OpCodes.Stloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4, 256);
+            eril.Emit(OpCodes.Bge, lcNext);
+            eril.Emit(OpCodes.Ldsfld, redPausedField);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Stelem_Ref);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stsfld, redPausedCountField);
+            eril.Emit(OpCodes.Ldloc, vChild);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Callvirt, goSetActiveRef);
+
+            eril.Append(lcNext);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stloc, vIdx);
+            eril.Append(lcCond);
+            eril.Emit(OpCodes.Ldloc, vChildCount);
+            eril.Emit(OpCodes.Blt, lcBody);
+
+            // 4) Pause CUTSCENE_RedeemerIntro too if active
+            eril.Append(eCheckIntro);
+            eril.Emit(OpCodes.Call, goFindRef);
+            eril.Emit(OpCodes.Stloc, vIntro);
+            eril.Emit(OpCodes.Ldloc, vIntro);
+            eril.Emit(OpCodes.Ldnull);
+            eril.Emit(OpCodes.Call, objEqRef);
+            eril.Emit(OpCodes.Brtrue, eRet);
+            eril.Emit(OpCodes.Ldloc, vIntro);
+            eril.Emit(OpCodes.Callvirt, goGetActiveSelfRef);
+            eril.Emit(OpCodes.Brfalse, eRet);
+            eril.Emit(OpCodes.Ldsfld, redPausedCountField);
+            eril.Emit(OpCodes.Stloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4, 256);
+            eril.Emit(OpCodes.Bge, eRet);
+            eril.Emit(OpCodes.Ldsfld, redPausedField);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldloc, vIntro);
+            eril.Emit(OpCodes.Stelem_Ref);
+            eril.Emit(OpCodes.Ldloc, vCnt);
+            eril.Emit(OpCodes.Ldc_I4_1);
+            eril.Emit(OpCodes.Add);
+            eril.Emit(OpCodes.Stsfld, redPausedCountField);
+            eril.Emit(OpCodes.Ldloc, vIntro);
+            eril.Emit(OpCodes.Ldc_I4_0);
+            eril.Emit(OpCodes.Callvirt, goSetActiveRef);
+            eril.Append(eRet);
+
+            // Fix GameObject.get_transform reference (not Component.get_transform!)
+            var goGetTransformRef = mod.ImportReference(goDef.Methods.First(m => m.Name == "get_transform" && m.Parameters.Count == 0));
+            foreach (var ins in enterRedFocus.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Callvirt && ins.Operand == getTransformRef)
+                    ins.Operand = goGetTransformRef;
+            }
+            WidenShortBranches(enterRedFocus.Body);
+        }
+        rtType.Methods.Add(enterRedFocus);
+
+        var exitRedFocus = new MethodDefinition(
+            "ExitRedeemerFocus",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        exitRedFocus.Body.InitLocals = true;
+        {
+            var xIdx = new VariableDefinition(mod.TypeSystem.Int32);
+            var xGo = new VariableDefinition(goRef);
+            exitRedFocus.Body.Variables.Add(xIdx);
+            exitRedFocus.Body.Variables.Add(xGo);
+            var xril = exitRedFocus.Body.GetILProcessor();
+            var xRet = xril.Create(OpCodes.Ret);
+            var xCond = xril.Create(OpCodes.Ldloc, xIdx);
+            var xNext = xril.Create(OpCodes.Ldloc, xIdx);
+            var xDoneLoop = xril.Create(OpCodes.Ldc_I4_0);
+
+            xril.Emit(OpCodes.Ldsfld, redFocusActiveField);
+            xril.Emit(OpCodes.Brfalse, xRet);
+            xril.Emit(OpCodes.Ldc_I4_0);
+            xril.Emit(OpCodes.Stsfld, redFocusActiveField);
+            xril.Emit(OpCodes.Ldsfld, redPausedField);
+            xril.Emit(OpCodes.Brfalse, xDoneLoop);
+            xril.Emit(OpCodes.Ldc_I4_0);
+            xril.Emit(OpCodes.Stloc, xIdx);
+            xril.Emit(OpCodes.Br, xCond);
+
+            var xBody = xril.Create(OpCodes.Ldsfld, redPausedField);
+            xril.Append(xBody);
+            xril.Emit(OpCodes.Ldloc, xIdx);
+            xril.Emit(OpCodes.Ldelem_Ref);
+            xril.Emit(OpCodes.Stloc, xGo);
+            xril.Emit(OpCodes.Ldloc, xGo);
+            xril.Emit(OpCodes.Ldnull);
+            xril.Emit(OpCodes.Call, objNeqRef);
+            var xClearSlot = xril.Create(OpCodes.Ldsfld, redPausedField);
+            xril.Emit(OpCodes.Brfalse, xClearSlot);
+            xril.Emit(OpCodes.Ldloc, xGo);
+            xril.Emit(OpCodes.Ldc_I4_1);
+            xril.Emit(OpCodes.Callvirt, goSetActiveRef);
+            xril.Append(xClearSlot);
+            xril.Emit(OpCodes.Ldloc, xIdx);
+            xril.Emit(OpCodes.Ldnull);
+            xril.Emit(OpCodes.Stelem_Ref);
+
+            xril.Append(xNext);
+            xril.Emit(OpCodes.Ldc_I4_1);
+            xril.Emit(OpCodes.Add);
+            xril.Emit(OpCodes.Stloc, xIdx);
+            xril.Append(xCond);
+            xril.Emit(OpCodes.Ldsfld, redPausedCountField);
+            xril.Emit(OpCodes.Blt, xBody);
+
+            xril.Append(xDoneLoop);
+            xril.Emit(OpCodes.Stsfld, redPausedCountField);
+            xril.Append(xRet);
+            WidenShortBranches(exitRedFocus.Body);
+        }
+        rtType.Methods.Add(exitRedFocus);
+
         mod.Types.Add(rtType);
-        Console.WriteLine("[DeathsDoorPatcher] Injected DDPortRuntime.{IsHighTier,ApplyTier,OptimizeSceneCamerasAndNpcs,RefreshLocalizedTexts,ReleaseVisualMeshCpuCopies,UnloadUnusedCjkAtlases,OnSceneSettled}");
+        Console.WriteLine("[DeathsDoorPatcher] Injected DDPortRuntime.{IsHighTier,ApplyTier,OptimizeSceneCamerasAndNpcs,RefreshLocalizedTexts,ReleaseVisualMeshCpuCopies,UnloadUnusedCjkAtlases,OnSceneSettled,ClearRedeemerFocusState,EnterRedeemerFocus,ExitRedeemerFocus}");
         return (apply, settled, optScene);
     }
 
@@ -2779,12 +3768,12 @@ internal static class Program
                 il.InsertBefore(first, il.Create(OpCodes.Callvirt, asm.MainModule.ImportReference(cgIsCreatedDef)));
                 il.InsertBefore(first, il.Create(OpCodes.Brfalse, first));
                 il.InsertBefore(first, il.Create(OpCodes.Call, asm.MainModule.ImportReference(cgTimeDef)));
-                il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_7));
+                il.InsertBefore(first, il.Create(OpCodes.Ldc_I4, 31));
                 il.InsertBefore(first, il.Create(OpCodes.And));
                 il.InsertBefore(first, il.Create(OpCodes.Brtrue, bindTarget));
                 WidenShortBranches(cgRender.Body);
                 modified = true;
-                Console.WriteLine("[DeathsDoorPatcher] Throttled ColorGradingRenderer.RenderHDRPipeline2D() LUT bake to every 8th frame");
+                Console.WriteLine("[DeathsDoorPatcher] Throttled ColorGradingRenderer.RenderHDRPipeline2D() LUT bake to every 32nd frame");
             }
         }
 
@@ -3696,6 +4685,7 @@ internal static class Program
                 foreach (var ret in gsStart.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
                 {
                     var lblRet = sil.Create(OpCodes.Ret);
+                    var lblNonPlayer = sil.Create(OpCodes.Ldarg_0);
                     ret.OpCode = OpCodes.Call;
                     ret.Operand = isHighMethod;
                     sil.InsertAfter(ret, lblRet);
@@ -3704,8 +4694,17 @@ internal static class Program
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Call, getGoRef2));
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldstr, "Player"));
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Callvirt, goCompareTagRef2));
-                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Brtrue, lblRet));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Brfalse, lblNonPlayer));
+                    // Player GroundSensor: 25 Hz (0.015s interval) instead of 50 Hz on low/med tiers
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldarg_0));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldfld, fBetween));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldc_R4, 0.015f));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Bge_Un, lblRet));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldarg_0));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldc_R4, 0.015f));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Stfld, fBetween));
+                    sil.InsertBefore(lblRet, sil.Create(OpCodes.Br, lblRet));
+                    sil.InsertBefore(lblRet, lblNonPlayer);
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldfld, fBetween));
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Ldc_R4, 0.1f));
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Bge_Un, lblRet));
@@ -3723,6 +4722,22 @@ internal static class Program
                     sil.InsertBefore(lblRet, sil.Create(OpCodes.Stfld, fCheckTimer));
                 }
                 WidenShortBranches(gsStart.Body);
+            }
+            var gsSafe = gs.Methods.FirstOrDefault(m => m.Name == "checkSafePos" && m.HasBody);
+            if (gsSafe != null && timeGetFrameCount != null)
+            {
+                var tfcGs = mod.ImportReference(timeGetFrameCount);
+                WidenShortBranches(gsSafe.Body);
+                var sfil = gsSafe.Body.GetILProcessor();
+                var sfFirst = gsSafe.Body.Instructions[0];
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.Call, isHighMethod));
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.Brtrue, sfFirst));
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.Call, tfcGs));
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.Ldc_I4_3));
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.And));
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.Brfalse, sfFirst));
+                sfil.InsertBefore(sfFirst, sfil.Create(OpCodes.Ret));
+                WidenShortBranches(gsSafe.Body);
             }
             if (gsLate != null && cmcInst != null)
             {
@@ -3956,19 +4971,106 @@ internal static class Program
             Console.WriteLine("[DeathsDoorPatcher] Fixed SkinnedMeshFixer.fixMeshesBounds() Blender lossyScale AABB blowup");
         }
 
-        // 15) Distance-cull off-screen Update() loops (HookshotPost, DoorSecretGlow, Pulser, Shine, HallCrow)
+        // 14b) Idle-disable BushWobble (317x in level22; wakes on OnTriggerStay) and disable
+        //      CardinalWindObject (192x) / WindObject on non-high tiers (after Start() init).
+        if (isHighMethod != null)
+        {
+            var bwType = mod.GetType("BushWobble");
+            var bwStart = bwType?.Methods.FirstOrDefault(m => m.Name == "Start" && m.HasBody);
+            var bwUpd = bwType?.Methods.FirstOrDefault(m => m.Name == "Update" && m.HasBody);
+            var bwTrig = bwType?.Methods.FirstOrDefault(m => m.Name == "OnTriggerStay" && m.HasBody);
+            var bwTimer = bwType?.Fields.FirstOrDefault(f => f.Name == "timer");
+            if (bwStart != null && bwUpd != null && bwTrig != null && bwTimer != null)
+            {
+                WidenShortBranches(bwStart.Body);
+                var bsil = bwStart.Body.GetILProcessor();
+                foreach (var ret in bwStart.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+                {
+                    var lblRet = bsil.Create(OpCodes.Ret);
+                    ret.OpCode = OpCodes.Call;
+                    ret.Operand = isHighMethod;
+                    bsil.InsertAfter(ret, lblRet);
+                    bsil.InsertBefore(lblRet, bsil.Create(OpCodes.Brtrue, lblRet));
+                    bsil.InsertBefore(lblRet, bsil.Create(OpCodes.Ldarg_0));
+                    bsil.InsertBefore(lblRet, bsil.Create(OpCodes.Ldc_I4_0));
+                    bsil.InsertBefore(lblRet, bsil.Create(OpCodes.Call, behSetEnabledRef));
+                }
+                WidenShortBranches(bwStart.Body);
+
+                WidenShortBranches(bwTrig.Body);
+                var btil = bwTrig.Body.GetILProcessor();
+                var btFirst = bwTrig.Body.Instructions[0];
+                btil.InsertBefore(btFirst, btil.Create(OpCodes.Ldarg_0));
+                btil.InsertBefore(btFirst, btil.Create(OpCodes.Ldc_I4_1));
+                btil.InsertBefore(btFirst, btil.Create(OpCodes.Call, behSetEnabledRef));
+                WidenShortBranches(bwTrig.Body);
+
+                WidenShortBranches(bwUpd.Body);
+                var buil = bwUpd.Body.GetILProcessor();
+                foreach (var ret in bwUpd.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+                {
+                    var lblRet = buil.Create(OpCodes.Ret);
+                    ret.OpCode = OpCodes.Call;
+                    ret.Operand = isHighMethod;
+                    buil.InsertAfter(ret, lblRet);
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Brtrue, lblRet));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Ldarg_0));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Ldfld, bwTimer));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Ldc_R4, 0f));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Bgt, lblRet));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Ldarg_0));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Ldc_I4_0));
+                    buil.InsertBefore(lblRet, buil.Create(OpCodes.Call, behSetEnabledRef));
+                }
+                WidenShortBranches(bwUpd.Body);
+                modified = true;
+                Console.WriteLine("[DeathsDoorPatcher] Idle-disabled BushWobble on non-high tiers (wakes on OnTriggerStay)");
+            }
+
+            int windDisabled = 0;
+            foreach (string wName in new[] { "CardinalWindObject", "WindObject" })
+            {
+                var wm = mod.GetType(wName)?.Methods.FirstOrDefault(m => m.Name == "Start" && m.HasBody);
+                if (wm == null) continue;
+                WidenShortBranches(wm.Body);
+                var wil = wm.Body.GetILProcessor();
+                foreach (var ret in wm.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+                {
+                    var lblRet = wil.Create(OpCodes.Ret);
+                    ret.OpCode = OpCodes.Call;
+                    ret.Operand = isHighMethod;
+                    wil.InsertAfter(ret, lblRet);
+                    wil.InsertBefore(lblRet, wil.Create(OpCodes.Brtrue, lblRet));
+                    wil.InsertBefore(lblRet, wil.Create(OpCodes.Ldarg_0));
+                    wil.InsertBefore(lblRet, wil.Create(OpCodes.Ldc_I4_0));
+                    wil.InsertBefore(lblRet, wil.Create(OpCodes.Call, behSetEnabledRef));
+                }
+                WidenShortBranches(wm.Body);
+                windDisabled++;
+            }
+            if (windDisabled > 0)
+            {
+                modified = true;
+                Console.WriteLine($"[DeathsDoorPatcher] Disabled {windDisabled} wind scripts (CardinalWindObject/WindObject) after Start() on non-high tiers");
+            }
+        }
+
+        // 15) Distance-cull off-screen Update() loops (+ 4x pre-throttle before get_transform on decorative ones)
         if (cmcInst != null)
         {
-            var distTargets = new (string TypeName, float MaxDistSq)[]
+            var distTargets = new (string TypeName, float MaxDistSq, bool Throttle4x)[]
             {
-                ("HookshotPost", 2025f),
-                ("DoorSecretGlow", 2025f),
-                ("Pulser", 2025f),
-                ("Shine", 2025f),
-                ("HallCrow", 1600f),
+                ("HookshotPost", 2025f, false),
+                ("DoorSecretGlow", 2025f, true),
+                ("Pulser", 2025f, true),
+                ("Shine", 2025f, true),
+                ("HallCrow", 1600f, true),
+                ("SinWobbleScale", 1600f, true),
             };
+            var tfc15 = timeGetFrameCount != null ? mod.ImportReference(timeGetFrameCount) : null;
+            var oid15 = objGetInstanceId != null ? mod.ImportReference(objGetInstanceId) : null;
             int dcCount = 0;
-            foreach (var (tName, maxDistSq) in distTargets)
+            foreach (var (tName, maxDistSq, throttle4x) in distTargets)
             {
                 var tm = mod.GetType(tName)?.Methods.FirstOrDefault(m => m.Name == "Update" && m.HasBody);
                 if (tm == null) continue;
@@ -3978,7 +5080,8 @@ internal static class Program
                 WidenShortBranches(tm.Body);
                 var dil = tm.Body.GetILProcessor();
                 var dFirst = tm.Body.Instructions[0];
-                dil.InsertBefore(dFirst, dil.Create(OpCodes.Ldsfld, cmcInst));
+                var dDistCheck = dil.Create(OpCodes.Ldsfld, cmcInst);
+                dil.InsertBefore(dFirst, dDistCheck);
                 dil.InsertBefore(dFirst, dil.Create(OpCodes.Ldnull));
                 dil.InsertBefore(dFirst, dil.Create(OpCodes.Call, objNeqRef));
                 dil.InsertBefore(dFirst, dil.Create(OpCodes.Brfalse, dFirst));
@@ -3995,13 +5098,26 @@ internal static class Program
                 dil.InsertBefore(dFirst, dil.Create(OpCodes.Ldc_R4, maxDistSq));
                 dil.InsertBefore(dFirst, dil.Create(OpCodes.Ble_Un, dFirst));
                 dil.InsertBefore(dFirst, dil.Create(OpCodes.Ret));
+                if (throttle4x && isHighMethod != null && tfc15 != null && oid15 != null)
+                {
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Call, isHighMethod));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Brtrue, dDistCheck));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Call, tfc15));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Ldarg_0));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Call, oid15));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Xor));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Ldc_I4_3));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.And));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Brfalse, dDistCheck));
+                    dil.InsertBefore(dDistCheck, dil.Create(OpCodes.Ret));
+                }
                 WidenShortBranches(tm.Body);
                 dcCount++;
             }
             if (dcCount > 0)
             {
                 modified = true;
-                Console.WriteLine($"[DeathsDoorPatcher] Distance-culled {dcCount} off-screen Update() loops (HookshotPost/DoorSecretGlow/Pulser/Shine/HallCrow)");
+                Console.WriteLine($"[DeathsDoorPatcher] Distance-culled {dcCount} off-screen Update() loops (+ 4x pre-throttle on DoorSecretGlow/Pulser/Shine/HallCrow/SinWobbleScale)");
             }
         }
 
@@ -4064,12 +5180,18 @@ internal static class Program
             Console.WriteLine("[DeathsDoorPatcher] Throttled ForestSpiritController.updateCulling() 8x (~6 Hz)");
         }
 
-        // 18) CookieGenerator: downscale 1024x1024 light-cookie RenderTexture -> 256x256 and throttle OnRenderObject()
-        // blit to every 3rd frame on low/med tier (eliminates full-res 1024x1024 RT Pass 2 fillrate overhead).
+        // 18) CookieGenerator: on DD_TIER=low (unless DD_COOKIES=1), clear theLight.cookie and disable
+        // CookieGenerator so it never triggers full-scene ForwardAdd (DIRECTIONAL_COOKIE) or fb7 256x256 blits.
+        // On med tier (or DD_COOKIES=1), downscale 1024x1024 RT -> 256x256 and throttle OnRenderObject() 3x.
         var cgType = mod.GetType("CookieGenerator");
         var cgStart = cgType?.Methods.FirstOrDefault(m => m.Name == "Start" && m.HasBody);
+        var cgUpdate = cgType?.Methods.FirstOrDefault(m => m.Name == "Update" && m.HasBody);
         var cgOnRender = cgType?.Methods.FirstOrDefault(m => m.Name == "OnRenderObject" && m.HasBody);
         var cgTargetRtF = cgType?.Fields.FirstOrDefault(f => f.Name == "targetTexture");
+        var cgLightF = cgType?.Fields.FirstOrDefault(f => f.Name == "theLight");
+        var stripCookiesRef = mod.GetType("DDPortRuntime")?.Methods.FirstOrDefault(m => m.Name == "ShouldStripCookies");
+        var cgLightDef = coreAsm.MainModule.GetType("UnityEngine.Light");
+        var cgLightSetCookie = cgLightDef?.Methods.FirstOrDefault(m => m.Name == "set_cookie" && m.Parameters.Count == 1);
         var rtDef = coreAsm.MainModule.GetType("UnityEngine.RenderTexture");
         var rtRelease = rtDef?.Methods.FirstOrDefault(m => m.Name == "Release" && m.Parameters.Count == 0);
         var rtCreate = rtDef?.Methods.FirstOrDefault(m => m.Name == "Create" && m.Parameters.Count == 0);
@@ -4082,9 +5204,31 @@ internal static class Program
             WidenShortBranches(cgStart.Body);
             var il18 = cgStart.Body.GetILProcessor();
             var first18 = cgStart.Body.Instructions[0];
-            // if (!DDPortRuntime.IsHighTier() && targetTexture != null && targetTexture.width > 256)
-            // { targetTexture.Release(); targetTexture.width = 256; targetTexture.height = 256; targetTexture.Create(); }
-            il18.InsertBefore(first18, il18.Create(OpCodes.Call, isHighMethod));
+            if (stripCookiesRef != null && cgLightF != null && cgLightSetCookie != null)
+            {
+                var cgNotLow = il18.Create(OpCodes.Call, isHighMethod);
+                var cgDisable = il18.Create(OpCodes.Ldarg_0);
+                il18.InsertBefore(first18, il18.Create(OpCodes.Call, stripCookiesRef));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Brfalse, cgNotLow));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgLightF));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldnull));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Call, objNeqRef));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Brfalse, cgDisable));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgLightF));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldnull));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, mod.ImportReference(cgLightSetCookie)));
+                il18.InsertBefore(first18, cgDisable);
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ldc_I4_0));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Callvirt, behSetEnabledRef));
+                il18.InsertBefore(first18, il18.Create(OpCodes.Ret));
+                il18.InsertBefore(first18, cgNotLow);
+            }
+            else
+            {
+                il18.InsertBefore(first18, il18.Create(OpCodes.Call, isHighMethod));
+            }
             il18.InsertBefore(first18, il18.Create(OpCodes.Brtrue, first18));
             il18.InsertBefore(first18, il18.Create(OpCodes.Ldarg_0));
             il18.InsertBefore(first18, il18.Create(OpCodes.Ldfld, cgTargetRtF));
@@ -4114,13 +5258,38 @@ internal static class Program
             WidenShortBranches(cgStart.Body);
             modified = true;
         }
+        if (cgUpdate != null && stripCookiesRef != null)
+        {
+            WidenShortBranches(cgUpdate.Body);
+            var il18u = cgUpdate.Body.GetILProcessor();
+            var first18u = cgUpdate.Body.Instructions[0];
+            il18u.InsertBefore(first18u, il18u.Create(OpCodes.Call, stripCookiesRef));
+            il18u.InsertBefore(first18u, il18u.Create(OpCodes.Brfalse, first18u));
+            il18u.InsertBefore(first18u, il18u.Create(OpCodes.Ret));
+            WidenShortBranches(cgUpdate.Body);
+            modified = true;
+        }
         if (cgOnRender != null && isHighMethod != null && timeGetFrameCount != null)
         {
             var tfc18 = mod.ImportReference(timeGetFrameCount);
             WidenShortBranches(cgOnRender.Body);
             var il18r = cgOnRender.Body.GetILProcessor();
             var first18r = cgOnRender.Body.Instructions[0];
-            il18r.InsertBefore(first18r, il18r.Create(OpCodes.Call, isHighMethod));
+            if (stripCookiesRef != null)
+            {
+                il18r.InsertBefore(first18r, il18r.Create(OpCodes.Call, stripCookiesRef));
+                il18r.InsertBefore(first18r, il18r.Create(OpCodes.Brfalse, first18r));
+                il18r.InsertBefore(first18r, il18r.Create(OpCodes.Ret));
+                // Insert non-low check right after Ret targeting original first18r
+                var afterSc = il18r.Create(OpCodes.Call, isHighMethod);
+                // Fix branch target of Brfalse above to jump to afterSc instead of skipping isHigh!
+                cgOnRender.Body.Instructions[1].Operand = afterSc;
+                il18r.InsertBefore(first18r, afterSc);
+            }
+            else
+            {
+                il18r.InsertBefore(first18r, il18r.Create(OpCodes.Call, isHighMethod));
+            }
             il18r.InsertBefore(first18r, il18r.Create(OpCodes.Brtrue, first18r));
             il18r.InsertBefore(first18r, il18r.Create(OpCodes.Call, tfc18));
             il18r.InsertBefore(first18r, il18r.Create(OpCodes.Ldc_I4_3));
@@ -4129,7 +5298,136 @@ internal static class Program
             il18r.InsertBefore(first18r, il18r.Create(OpCodes.Ret));
             WidenShortBranches(cgOnRender.Body);
             modified = true;
-            Console.WriteLine("[DeathsDoorPatcher] Optimized CookieGenerator (256x256 RT + 3x OnRenderObject blit throttle on low/med)");
+            Console.WriteLine("[DeathsDoorPatcher] Optimized CookieGenerator (disabled on low tier; 256x256 RT + 3x throttle on med)");
+        }
+
+        // 19) Redeemer Combat Focus Mode hooks (enter on startedFight=true, exit on real Redeemer OnDeath/OnDisable)
+        var redType = mod.GetType("Redeemer");
+        var enterRedM = mod.GetType("DDPortRuntime")?.Methods.FirstOrDefault(m => m.Name == "EnterRedeemerFocus");
+        var exitRedM = mod.GetType("DDPortRuntime")?.Methods.FirstOrDefault(m => m.Name == "ExitRedeemerFocus");
+        var redCutsceneF = redType?.Fields.FirstOrDefault(f => f.Name == "cutsceneOnly");
+        var redStartedF = redType?.Fields.FirstOrDefault(f => f.Name == "startedFight");
+        if (redType != null && enterRedM != null && exitRedM != null && redCutsceneF != null && redStartedF != null)
+        {
+            var redUpd = redType.Methods.FirstOrDefault(m => m.Name == "Update" && m.HasBody);
+            int enterHooks = 0;
+            if (redUpd != null)
+            {
+                WidenShortBranches(redUpd.Body);
+                var ril19 = redUpd.Body.GetILProcessor();
+                for (int i = 0; i < redUpd.Body.Instructions.Count; i++)
+                {
+                    var ins = redUpd.Body.Instructions[i];
+                    if (ins.OpCode == OpCodes.Stfld && ins.Operand is FieldReference fr &&
+                        fr.Name == "startedFight" && fr.DeclaringType.FullName == "Redeemer")
+                    {
+                        ril19.InsertAfter(ins, ril19.Create(OpCodes.Call, enterRedM));
+                        i++;
+                        enterHooks++;
+                    }
+                }
+                WidenShortBranches(redUpd.Body);
+            }
+            int exitHooks = 0;
+            foreach (string rmName in new[] { "OnDeath", "OnDisable" })
+            {
+                var rm = redType.Methods.FirstOrDefault(m => m.Name == rmName && m.HasBody);
+                if (rm == null) continue;
+                WidenShortBranches(rm.Body);
+                var ril19 = rm.Body.GetILProcessor();
+                var rFirst = rm.Body.Instructions[0];
+                ril19.InsertBefore(rFirst, ril19.Create(OpCodes.Ldarg_0));
+                ril19.InsertBefore(rFirst, ril19.Create(OpCodes.Ldfld, redCutsceneF));
+                ril19.InsertBefore(rFirst, ril19.Create(OpCodes.Brtrue, rFirst));
+                ril19.InsertBefore(rFirst, ril19.Create(OpCodes.Call, exitRedM));
+                WidenShortBranches(rm.Body);
+                exitHooks++;
+            }
+            if (enterHooks > 0 || exitHooks > 0)
+            {
+                modified = true;
+                Console.WriteLine($"[DeathsDoorPatcher] Hooked Redeemer focus mode ({enterHooks} enter, {exitHooks} exit)");
+            }
+        }
+
+        // 20) Throttle RippleSpawner.FixedUpdate() (4x) & KillKey.Update() (8x when delay <= 0) on non-high tiers
+        if (isHighMethod != null && timeGetFrameCount != null && objGetInstanceId != null)
+        {
+            var tfc20 = mod.ImportReference(timeGetFrameCount);
+            var oid20 = mod.ImportReference(objGetInstanceId);
+            var rsFix = mod.GetType("RippleSpawner")?.Methods.FirstOrDefault(m => m.Name == "FixedUpdate" && m.HasBody);
+            if (rsFix != null)
+            {
+                WidenShortBranches(rsFix.Body);
+                var il20 = rsFix.Body.GetILProcessor();
+                var first20 = rsFix.Body.Instructions[0];
+                il20.InsertBefore(first20, il20.Create(OpCodes.Call, isHighMethod));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Brtrue, first20));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Call, tfc20));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Ldarg_0));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Call, oid20));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Xor));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Ldc_I4_3));
+                il20.InsertBefore(first20, il20.Create(OpCodes.And));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Brfalse, first20));
+                il20.InsertBefore(first20, il20.Create(OpCodes.Ret));
+                WidenShortBranches(rsFix.Body);
+                modified = true;
+                Console.WriteLine("[DeathsDoorPatcher] Throttled RippleSpawner.FixedUpdate() 4x on non-high tiers");
+            }
+            var kkType = mod.GetType("KillKey");
+            var kkUpd = kkType?.Methods.FirstOrDefault(m => m.Name == "Update" && m.HasBody);
+            var kkDelayF = kkType?.Fields.FirstOrDefault(f => f.Name == "delay");
+            if (kkUpd != null && kkDelayF != null)
+            {
+                WidenShortBranches(kkUpd.Body);
+                var il20k = kkUpd.Body.GetILProcessor();
+                var first20k = kkUpd.Body.Instructions[0];
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Call, isHighMethod));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Brtrue, first20k));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Ldarg_0));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Ldfld, kkDelayF));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Ldc_R4, 0f));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Bgt, first20k));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Call, tfc20));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Ldarg_0));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Call, oid20));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Xor));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Ldc_I4_7));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.And));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Brfalse, first20k));
+                il20k.InsertBefore(first20k, il20k.Create(OpCodes.Ret));
+                WidenShortBranches(kkUpd.Body);
+                modified = true;
+                Console.WriteLine("[DeathsDoorPatcher] Throttled KillKey.Update() 8x (when delay <= 0) on non-high tiers");
+            }
+        }
+
+        // 21) Forward-rendering stencil fix: closed ShortcutDoors call materialQueue(2000), which renders
+        //     BEFORE InsideDoor_Mask (2450) & InsideDoor_Mask Reverse (2451) in Forward mode. Move to 2460.
+        var sdClosed = mod.GetType("ShortcutDoor")?.Methods.FirstOrDefault(m => m.Name == "Anim_DoorClosed" && m.HasBody);
+        if (sdClosed != null)
+        {
+            int qPatched = 0;
+            var sdInstrs = sdClosed.Body.Instructions;
+            for (int i = 1; i < sdInstrs.Count; i++)
+            {
+                if (sdInstrs[i].OpCode == OpCodes.Call &&
+                    sdInstrs[i].Operand is MethodReference smr &&
+                    smr.Name == "materialQueue" &&
+                    smr.Parameters.Count == 1 &&
+                    GetLdcI4Value(sdInstrs[i - 1]) == 2000)
+                {
+                    sdInstrs[i - 1].OpCode = OpCodes.Ldc_I4;
+                    sdInstrs[i - 1].Operand = 2460;
+                    qPatched++;
+                }
+            }
+            if (qPatched > 0)
+            {
+                modified = true;
+                Console.WriteLine($"[DeathsDoorPatcher] Updated ShortcutDoor.Anim_DoorClosed() materialQueue(2000 -> 2460) for Forward stencil order ({qPatched} site(s))");
+            }
         }
 
         return modified;

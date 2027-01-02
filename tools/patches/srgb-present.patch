@@ -61,7 +61,7 @@ index d5dd611..25ffa41 100644
      G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
      G.GenFramebuffers(1, &g_sfbo);
 diff --git a/runtime/host/display_sdl.c b/runtime/host/display_sdl.c
-index bbad038..dee165d 100644
+index bbad038..e18253d 100644
 --- a/runtime/host/display_sdl.c
 +++ b/runtime/host/display_sdl.c
 @@ -252,31 +252,37 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
@@ -126,7 +126,34 @@ index bbad038..dee165d 100644
      }
      if (!g_ctx) {
          fprintf(stderr, "[display] SDL (%s) has no GLES window: %s\n", driver ? driver : "?", err);
-@@ -383,9 +389,11 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+@@ -309,13 +315,25 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+     E.GetConfigAttrib(dpy, cfg, EGL_DEPTH_SIZE, &d); E.GetConfigAttrib(dpy, cfg, EGL_STENCIL_SIZE, &s);
+     E.GetConfigAttrib(dpy, cfg, EGL_SAMPLES, &ms); E.GetConfigAttrib(dpy, cfg, EGL_RENDERABLE_TYPE, &rt);
+     if (!E.QuerySurface(dpy, surf, EGL_GL_COLORSPACE_KHR, &cs)) cs = 0;
++    int gl_srgb = 0;
++    if (cs != EGL_GL_COLORSPACE_SRGB_KHR && tries[t].major >= 3) {
++        void (*get_fb_param)(unsigned, unsigned, unsigned, int *) =
++            (void (*)(unsigned, unsigned, unsigned, int *))SDL_GL_GetProcAddress("glGetFramebufferAttachmentParameteriv");
++        int enc = 0;
++        if (get_fb_param) {
++            get_fb_param(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, 0x0405 /* GL_BACK */,
++                         0x8210 /* GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING */, &enc);
++            if (enc == 0x8C40 /* GL_SRGB */) { cs = EGL_GL_COLORSPACE_SRGB_KHR; gl_srgb = 1; }
++        }
++    }
+     const char *vendor = E.QueryString(dpy, EGL_VENDOR), *version = E.QueryString(dpy, EGL_VERSION);
+     const unsigned char *(*get_string)(unsigned) = (const unsigned char *(*)(unsigned))SDL_GL_GetProcAddress("glGetString");
+     const unsigned char *renderer = get_string ? get_string(GL_RENDERER) : NULL, *glver = get_string ? get_string(GL_VERSION) : NULL;
+     fprintf(stderr, "[display] SDL %s: EGL %s (%s), %s, %s\n", driver ? driver : "?", version ? version : "?",
+             vendor ? vendor : "?", renderer ? (const char *)renderer : "?", glver ? (const char *)glver : "?");
+     fprintf(stderr, "[display] config %d: RGBA %d%d%d%d depth %d stencil %d samples %d%s%s\n", id, r, g, b, a, d, s, ms,
+-            rt & EGL_OPENGL_ES3_BIT ? ", ES3" : ", no ES3 (Unity takes GLES2)", cs == EGL_GL_COLORSPACE_SRGB_KHR ? ", sRGB" : "");
++            rt & EGL_OPENGL_ES3_BIT ? ", ES3" : ", no ES3 (Unity takes GLES2)",
++            gl_srgb ? ", sRGB (GL)" : (cs == EGL_GL_COLORSPACE_SRGB_KHR ? ", sRGB" : ""));
+ 
+     const char *iv = getenv("UA_SWAP_INTERVAL");
+     int interval = iv && *iv ? atoi(iv) : 1;
+@@ -383,9 +401,11 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
              pw = g_rw; ph = g_rh;
          }
      }
@@ -140,7 +167,7 @@ index bbad038..dee165d 100644
      if (pw && tries[t].major >= 3 && glpresent_wanted()) {
          const char *asp = getenv("UA_ASPECT");
          // (KMSDRM, where it was measured; X11 and Wayland, where display_test.sh checks it: ROCKNIX's
-@@ -398,6 +406,12 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+@@ -398,6 +418,12 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
              const char *ex = E.QueryString(dpy, EGL_EXTENSIONS);
              if (ex && strstr(ex, "EGL_KHR_surfaceless_context")) {
                  g_pt = 1; g_dpy = dpy; g_cfg = cfg;
@@ -153,11 +180,11 @@ index bbad038..dee165d 100644
                  glpresent_start(pw, ph, dw, dh, &g_ptw);
              } else fprintf(stderr, "[display] UA_PRESENT_THREAD: no EGL_KHR_surfaceless_context: off\n");
          }
-@@ -411,6 +425,7 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+@@ -411,6 +437,7 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
      out->swap = sdl_swap;
      out->swap_interval = sdl_swap_interval;
      if (g_rw) { out->width = g_rw; out->height = g_rh; }
-+    if (srgb_fbo_active) out->srgb = 1;
++    if (srgb_fbo_active || cs == EGL_GL_COLORSPACE_SRGB_KHR) out->srgb = 1;
      *width = g_rw ? g_rw : dw;
      *height = g_rw ? g_rh : dh;
      *refresh = hz;

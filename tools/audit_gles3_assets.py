@@ -91,6 +91,9 @@ VS_BAKED_YFLIP_RE = re.compile(
     rb"|\(-in_TEXCOORD\d+\.y\)\s*\+\s*1\.0)"
 )
 FS_PROJ_DIV_RE = re.compile(rb"vs_TEXCOORD\d+\.xy\s*/\s*vs_TEXCOORD\d+\.ww")
+SPECCUBE_LOG2_RE = re.compile(
+    rb"([ \t]+)(u_xlat\d+(?:\.[xyzw])?) = (unity_SpecCube[01]_HDR\.w) \* \2 \+ 1\.0;\n\1\2 = log2\(\2\);"
+)
 
 
 def collect_asset_files(root: str, include_levels: bool = True, include_bundles: bool = True) -> list[str]:
@@ -355,6 +358,7 @@ def cmd_audit(root: str) -> int:
     grab_hits: Counter = Counter()
     vs_flip_hits: set[tuple[str, str]] = set()
     neg_alpha_hits: Counter = Counter()
+    speccube_log2_hits: Counter = Counter()
     mediump_hits: set[tuple[str, str]] = set()
 
     for fp in files:
@@ -410,6 +414,9 @@ def cmd_audit(root: str) -> int:
                             if re.search(rb"\(-u_xlat\d+\.y\)\s*\*\s*0\.5\s*\+\s*1\.0|vec2\(1\.0,\s*-1\.0\)", fs):
                                 grab_hits[(rel, nm)] += 1
 
+                for m_sc in SPECCUBE_LOG2_RE.finditer(raw):
+                    speccube_log2_hits[(rel, nm)] += 1
+
                 if blended and b"discard;" not in raw:
                     if ALPHA_SUB_RE.search(raw) or (nm == "2DxFX/Standard/PlasmaShield" and PLASMA_SHIELD_RE.search(raw)):
                         neg_alpha_hits[(rel, nm)] += len(ALPHA_SUB_RE.findall(raw)) + (
@@ -440,6 +447,9 @@ def cmd_audit(root: str) -> int:
     print(f"  Unclamped negative alpha (HDR FP16): {len(neg_alpha_hits)}")
     for (rel, nm), c in neg_alpha_hits.most_common(15):
         print(f"    [FIX]  {rel} :: {nm} ({c} ops)")
+    print(f"  Unclamped SpecCube log2 (NaN):       {len(speccube_log2_hits)}")
+    for (rel, nm), c in speccube_log2_hits.most_common(15):
+        print(f"    [FIX]  {rel} :: {nm} ({c} ops)")
     print(f"  Mali mediump float shaders:          {len(mediump_hits)}")
     for rel, nm in sorted(mediump_hits)[:15]:
         print(f"    [CHK]  {rel} :: {nm}")
@@ -452,7 +462,7 @@ def cmd_audit(root: str) -> int:
     for ln in inspect_project_settings(root):
         print(ln)
 
-    actionable = len(missing_runtime) + len(ppv2_hits) + len(grab_hits) + len(neg_alpha_hits) + len(mediump_hits) + (1 if ic_bad else 0)
+    actionable = len(missing_runtime) + len(ppv2_hits) + len(grab_hits) + len(neg_alpha_hits) + len(speccube_log2_hits) + len(mediump_hits) + (1 if ic_bad else 0)
     print(f"\nAudit status: {'CLEAN (0 actionable defects)' if actionable == 0 else f'ACTION NEEDED ({actionable} defects)'}")
     return 0 if actionable == 0 else 1
 
@@ -485,6 +495,29 @@ def clamp_negative_alpha(shader_name: str, raw: bytes) -> tuple[bytes, int]:
             count += 1
             return (b" " * pad) + body
         patched = PLASMA_SHIELD_RE.sub(repl_ps, patched)
+    return patched, count
+
+
+def clamp_speccube_log2(raw: bytes) -> tuple[bytes, int]:
+    count = 0
+
+    def repl(m: re.Match) -> bytes:
+        nonlocal count
+        orig = m.group(0)
+        indent = m.group(1)
+        var = m.group(2)
+        hdr = m.group(3)
+        line1 = var + b"=" + hdr + b"*" + var + b"+1.0;"
+        line2 = var + b"=log2(max(" + var + b",1e-5));"
+        # Distribute available padding across leading indents of line1/line2 to keep exact byte length.
+        avail = len(orig) - (len(line1) + 1 + len(line2))
+        assert avail >= 0, f"Cannot fit exact-length SpecCube log2 clamp for {orig!r}"
+        pad1 = min(len(indent), avail)
+        pad2 = avail - pad1
+        count += 1
+        return (b" " * pad1) + line1 + b"\n" + (b" " * pad2) + line2
+
+    patched = SPECCUBE_LOG2_RE.sub(repl, raw)
     return patched, count
 
 
@@ -555,6 +588,10 @@ def fix_assets_file(path: str) -> tuple[int, int]:
                         if acnt:
                             total_subs += acnt
                             changed_shader = True
+                    patched, sc_cnt = clamp_speccube_log2(patched)
+                    if sc_cnt:
+                        total_subs += sc_cnt
+                        changed_shader = True
                     if patched != raw:
                         assert len(patched) == len(raw) == ul
                         chunk = lz4.block.compress(patched, store_size=False)

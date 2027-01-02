@@ -39,10 +39,20 @@ ALLOWED_ANCESTOR_SCRIPTS = {
     "LevelChunk",
     "EnvironmentMeshControl",
     "HardwareDisabler",
+    "ChunkViewer",
+    "qb_Object",
+}
+
+ALLOWED_SELF_SCRIPTS = {
+    "qb_Object",
+}
+
+IGNORED_REF_SCRIPTS = {
+    "ChunkViewer",
+    "qb_Object",
 }
 
 FORBIDDEN_SELF_COMPS = {
-    "MonoBehaviour",
     "Animator",
     "Animation",
     "Rigidbody",
@@ -66,7 +76,6 @@ RUNTIME_CULLED_PREFIXES = (
     "Mushroom2",
     "floorPlantLeaf",
     "plantPotLeaf",
-    "BushStatic",
 )
 
 SAFE_OPAQUE_SHADERS = {
@@ -83,12 +92,15 @@ SAFE_OPAQUE_SHADERS = {
     "Custom/Frost Standard World Projection XYZ",
     "Custom/Frost Standard",
     "Custom/StandardDesaturateTexture",
+    "Custom/Dissolve Standard",
     "Unlit/Color",
+    "Unlit/Cloud Shader",
+    "ProBuilder/Unlit Solid Color",
     "Toon/Lit",
 }
 
 BATCH_PREFIX = "PM_StaticBatch_"
-MAX_VERTS_PER_CHUNK = 60000  # comfortably under UInt16 65535 limit
+MAX_VERTS_PER_CHUNK = 24000  # tighter chunks improve frustum culling on Mali-G31 while staying well under UInt16 65535
 
 
 def resolve_ref(sf, pptr):
@@ -589,6 +601,7 @@ def batch_data_dir(
         comp_type = {pid: o.type.name for pid, o in sf.objects.items()}
         go_info = {}
         tr_parent = {}
+        tr_has_children: set[int] = set()
         go_to_tr = {}
         tr_to_go = {}
         tr_local = {}
@@ -598,7 +611,7 @@ def batch_data_dir(
 
         for pid, obj in sf.objects.items():
             t = obj.type.name
-            if t in ("GameObject", "Transform", "MeshRenderer", "MeshFilter"):
+            if t in ("GameObject", "Transform", "RectTransform", "MeshRenderer", "MeshFilter"):
                 scene_pids.add(pid)
             if t == "GameObject":
                 tt = obj.read_typetree()
@@ -608,13 +621,16 @@ def batch_data_dir(
                     if c["component"]["m_FileID"] == 0
                 ]
                 go_info[pid] = (tt.get("m_Name", ""), bool(tt.get("m_IsActive", True)), int(tt.get("m_Layer", 0)), comps)
-            elif t == "Transform":
+            elif t in ("Transform", "RectTransform"):
                 tt = obj.read_typetree()
                 gp = tt["m_GameObject"]["m_PathID"]
                 tr_parent[pid] = tt["m_Father"]["m_PathID"]
+                if tt.get("m_Children"):
+                    tr_has_children.add(pid)
                 go_to_tr[gp] = pid
                 tr_to_go[pid] = gp
-                tr_local[pid] = (tt["m_LocalPosition"], tt["m_LocalRotation"], tt["m_LocalScale"])
+                if "m_LocalPosition" in tt:
+                    tr_local[pid] = (tt["m_LocalPosition"], tt["m_LocalRotation"], tt["m_LocalScale"])
             elif t == "MeshFilter":
                 tt = obj.read_typetree()
                 mf_by_go[tt["m_GameObject"]["m_PathID"]] = (pid, resolve_ref(sf, tt.get("m_Mesh", {})))
@@ -629,14 +645,26 @@ def batch_data_dir(
         # tracking WHICH script class names reference it so GameRoom._CONTENTS becomes a clean
         # visibility scope rather than rejecting the whole room!
         mb_referenced: dict[int, set[str]] = defaultdict(set)
+        non_mb_referenced: set[int] = set()
         for pid, obj in sf.objects.items():
-            if obj.type.name != "MonoBehaviour":
+            t = obj.type.name
+            if t in ("Animator", "PlayableDirector", "Animation"):
+                raw = obj.get_raw_data()
+                n = len(raw)
+                for off in range(0, n - 11, 4):
+                    fid, tpid = struct.unpack_from("<iq", raw, off)
+                    if fid == 0 and tpid in scene_pids:
+                        non_mb_referenced.add(tpid)
+                continue
+            if t != "MonoBehaviour":
                 continue
             raw = obj.get_raw_data()
             n = len(raw)
             if n < 40:
                 continue
             sname = mb_script.get(pid, "")
+            if sname in IGNORED_REF_SCRIPTS:
+                continue
             for off in range(28, n - 11, 4):
                 fid, tpid = struct.unpack_from("<iq", raw, off)
                 if fid == 0 and tpid in scene_pids:
@@ -681,6 +709,11 @@ def batch_data_dir(
 
             ctypes = {comp_type.get(c, "") for c in comps}
             if ctypes & FORBIDDEN_SELF_COMPS:
+                continue
+            if any(
+                comp_type.get(c) == "MonoBehaviour" and mb_script.get(c, "") not in ALLOWED_SELF_SCRIPTS
+                for c in comps
+            ):
                 continue
 
             tr_pid = go_to_tr.get(gp, 0)
@@ -810,8 +843,14 @@ def batch_data_dir(
 
         total_cand_draws = sum(c[1] for c in cand_chunks)
         total_cand_mb = sum(c[2] for c in cand_chunks) / 1048576.0
-        if total_cand_draws >= 650:
-            # Allow finishing 100% of a boss/arena level like level25 (~28 MB) without bloating 150 MB overworlds
+        if lv == "level22":
+            # Graveyard/Redeemer mega-level needs 90 MB to batch bannisterTop/bannisterParts3/BushStatic cleanly
+            lv_budget_mb = max(heavy_level_mb, 90.0)
+        elif lv == "level12":
+            # Lord of Doors arena mega-level (includes R_Garden BushStatic, planks & leafPiles)
+            lv_budget_mb = max(heavy_level_mb, 68.0)
+        elif total_cand_draws >= 650:
+            # Allow finishing 100% of a boss/arena level like level25 (~28 MB) without bloating overworlds
             lv_budget_mb = max(heavy_level_mb, 29.0) if total_cand_mb <= 30.0 else heavy_level_mb
         else:
             lv_budget_mb = max_level_mb
@@ -833,6 +872,7 @@ def batch_data_dir(
             continue
 
         actual_bytes = 0
+        lv_deactivated = 0
         if not dry_run:
             next_pid = max(sf.objects.keys()) + 1
             for c_idx, (draws_saved, _, need_tan, ch) in enumerate(selected):
@@ -854,12 +894,35 @@ def batch_data_dir(
                 mf_tree["m_Mesh"] = {"m_FileID": 0, "m_PathID": next_pid}
                 host_mf_obj.save_typetree(mf_tree)
 
-                # Disable merged sibling MeshRenderers (leaving GameObjects & Colliders intact!)
+                # Disable merged sibling MeshRenderers (leaving GameObjects & Colliders intact!),
+                # and deactivate pure dead leaf GOs (0 children, only T/MF/MR, unreferenced).
                 for m in ch[1:]:
                     mr_obj = sf.objects[m["mr_pid"]]
                     mr_tree = mr_obj.read_typetree()
                     mr_tree["m_Enabled"] = False
                     mr_obj.save_typetree(mr_tree)
+
+                    gp = m["gp"]
+                    tr_pid = go_to_tr.get(gp, 0)
+                    if (
+                        tr_pid
+                        and tr_pid not in tr_has_children
+                        and {comp_type.get(c, "") for c in go_info[gp][3]}.issubset({"Transform", "MeshFilter", "MeshRenderer"})
+                        and gp not in mb_referenced
+                        and tr_pid not in mb_referenced
+                        and m["mr_pid"] not in mb_referenced
+                        and m["mf_pid"] not in mb_referenced
+                        and gp not in non_mb_referenced
+                        and tr_pid not in non_mb_referenced
+                        and m["mr_pid"] not in non_mb_referenced
+                        and m["mf_pid"] not in non_mb_referenced
+                    ):
+                        go_obj = sf.objects[gp]
+                        go_tree = go_obj.read_typetree()
+                        if go_tree.get("m_IsActive", True):
+                            go_tree["m_IsActive"] = False
+                            go_obj.save_typetree(go_tree)
+                            lv_deactivated += 1
 
                 next_pid += 1
 
@@ -875,7 +938,8 @@ def batch_data_dir(
         total_bytes += actual_bytes
         print(
             f"[batch_static_meshes] {lv:8s}: merged {lv_draws + len(selected):4d} -> {len(selected):3d} chunks "
-            f"(saves {lv_draws:4d} draws, +{actual_bytes / 1048576.0:5.2f} MB / {lv_budget_mb:.0f} MB cap)"
+            f"(saves {lv_draws:4d} draws, +{actual_bytes / 1048576.0:5.2f} MB / {lv_budget_mb:.0f} MB cap, "
+            f"deactivated {lv_deactivated:4d} dead leaves)"
         )
 
     mode = "DRY-RUN" if dry_run else "APPLIED"
@@ -888,11 +952,11 @@ def batch_data_dir(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline spatial-chunk static mesh batcher for Death's Door")
     ap.add_argument("data_dir", help="Path to staged_data directory containing level* and *.assets")
-    ap.add_argument("--cell-size", type=float, default=48.0, help="World-space XZ spatial cell size in meters (default: 48)")
+    ap.add_argument("--cell-size", type=float, default=24.0, help="World-space XZ spatial cell size in meters (default: 24)")
     ap.add_argument("--min-group", type=int, default=2, help="Minimum MeshRenderers per chunk (default: 2)")
     ap.add_argument("--max-level-mb", type=float, default=12.0, help="Per-level VBO+IBO budget in MB (default: 12)")
     ap.add_argument("--heavy-level-mb", type=float, default=22.0, help="Budget for heavy levels >=650 draws (default: 22)")
-    ap.add_argument("--max-total-mb", type=float, default=500.0, help="Global disk/APK budget across all levels in MB (default: 500)")
+    ap.add_argument("--max-total-mb", type=float, default=650.0, help="Global disk/APK budget across all levels in MB (default: 650)")
     ap.add_argument("--dry-run", action="store_true", help="Report savings without modifying level files")
     args = ap.parse_args()
 

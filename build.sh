@@ -80,7 +80,8 @@ for patch_file in \
   "$ROOT/tools/patches/wwise-v135-v145.patch" \
   "$ROOT/tools/patches/srgb-present.patch" \
   "$ROOT/tools/patches/gles3-shadows.patch" \
-  "$ROOT/tools/patches/exit-hotkey.patch"; do
+  "$ROOT/tools/patches/exit-hotkey.patch" \
+  "$ROOT/tools/patches/texcodec-straight-alpha.patch"; do
   [ -f "$patch_file" ] || continue
   pname="$(basename "$patch_file")"
   if git -C "$PMUNITY_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
@@ -93,6 +94,8 @@ for patch_file in \
     echo "==> GLES3 shadow/flip fixes already present in $PMUNITY_DIR"
   elif [ "$pname" = "exit-hotkey.patch" ] && grep -q "evdev_hotkey_poll" "$PMUNITY_DIR/runtime/host/input.c" 2>/dev/null; then
     echo "==> Exit hotkey support already present in $PMUNITY_DIR"
+  elif [ "$pname" = "texcodec-straight-alpha.patch" ] && grep -q "straight_alpha_resize" "$PMUNITY_DIR/setup-rs/crates/texcodec/src/image.rs" 2>/dev/null; then
+    echo "==> Straight-alpha texture resize fix already present in $PMUNITY_DIR"
   else
     echo "==> Applying $pname to $PMUNITY_DIR..."
     git -C "$PMUNITY_DIR" apply "$patch_file"
@@ -208,6 +211,9 @@ done
 echo "==> Auditing & fixing D3D11->GLES3 shader Y-flips..."
 "$PYTHON" "$ROOT/tools/audit_gles3_assets.py" --audit "$WORK/staged_data" || true
 "$PYTHON" "$ROOT/tools/audit_gles3_assets.py" --fix "$WORK/staged_data"
+
+echo "==> Decimating repetitive visual-only static meshes (QEM, MeshCollider-safe)..."
+"$PYTHON" "$ROOT/tools/decimate_static_meshes.py" "$WORK/staged_data"
 
 echo "==> Batching static walls/trees/props into GPU-only spatial chunks..."
 "$PYTHON" "$ROOT/tools/batch_static_meshes.py" "$WORK/staged_data"

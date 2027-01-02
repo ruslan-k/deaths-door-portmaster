@@ -39,6 +39,7 @@ def patch_globalgamemanagers(
     quality: bool,
     no_analytics: bool,
     forward_mobile: bool = False,
+    no_gpu_skinning: bool = False,
 ) -> None:
     env = UnityPy.load(path)
     changed = False
@@ -124,7 +125,7 @@ def patch_globalgamemanagers(
                 print(f"[optimize_assets] TimeManager.Maximum Allowed Timestep: {old:.3f} -> 0.050 (Fixed Timestep kept at {tree.get('Fixed Timestep', 0.02):.3f})")
                 obj.save_typetree(tree)
                 changed = True
-        elif (no_warn_stacktrace or native_res) and tname == "PlayerSettings":
+        elif (no_warn_stacktrace or native_res or no_gpu_skinning) and tname == "PlayerSettings":
             tree = obj.read_typetree()
             mod = False
             if no_warn_stacktrace:
@@ -140,6 +141,10 @@ def patch_globalgamemanagers(
             if native_res and tree.get("defaultIsNativeResolution") is False:
                 tree["defaultIsNativeResolution"] = True
                 print("[optimize_assets] PlayerSettings.defaultIsNativeResolution: False -> True")
+                mod = True
+            if no_gpu_skinning and tree.get("gpuSkinning"):
+                tree["gpuSkinning"] = False
+                print("[optimize_assets] PlayerSettings.gpuSkinning: True -> False")
                 mod = True
             if mod:
                 obj.save_typetree(tree)
@@ -373,6 +378,95 @@ def shrink_render_textures(data_dir: str) -> None:
         os.replace(tmp, sa15)
 
 
+def convert_bc6h_cubemaps(data_dir: str) -> int:
+    """Decode PC-only BC6H (fmt=24) Cubemaps to Mali-safe inline RGBA32 (fmt=4) with all mips."""
+    try:
+        import numpy as np
+        import texture2ddecoder
+    except ImportError:
+        print("[optimize_assets] Warning: texture2ddecoder/numpy missing; skipping BC6H cubemap conversion")
+        return 0
+
+    files = sorted(
+        f for f in os.listdir(data_dir)
+        if os.path.isfile(os.path.join(data_dir, f))
+        and (f.endswith(".assets") or f.startswith("level"))
+        and not f.endswith((".resS", ".resource"))
+    )
+    converted = 0
+    for fname in files:
+        fpath = os.path.join(data_dir, fname)
+        env = UnityPy.load(fpath)
+        changed = False
+        for obj in env.objects:
+            if obj.type.name != "Cubemap":
+                continue
+            tree = obj.read_typetree()
+            if int(tree.get("m_TextureFormat", 0)) != 24:
+                continue
+            w = int(tree.get("m_Width", 0))
+            h = int(tree.get("m_Height", 0))
+            n_faces = int(tree.get("m_ImageCount", 6))
+            n_mips = int(tree.get("m_MipCount", 1))
+            sd = tree.get("m_StreamData", {})
+            sd_size = int(sd.get("size", 0))
+            if sd_size > 0 and sd.get("path"):
+                res_path = os.path.join(data_dir, os.path.basename(sd["path"].replace("\\", "/")))
+                if not os.path.isfile(res_path):
+                    continue
+                with open(res_path, "rb") as f:
+                    f.seek(int(sd["offset"]))
+                    raw = f.read(sd_size)
+            else:
+                raw = bytes(tree.get("image data", b""))
+            if not raw or w <= 0 or h <= 0 or len(raw) % n_faces != 0:
+                continue
+
+            face_src_sz = len(raw) // n_faces
+            out_bytes = bytearray()
+            face_dst_sz = 0
+            for fi in range(n_faces):
+                fraw = raw[fi * face_src_sz : (fi + 1) * face_src_sz]
+                foff = 0
+                mw, mh = w, h
+                dst_this = 0
+                for _ in range(n_mips):
+                    bc_sz = max(1, (mw + 3) // 4) * max(1, (mh + 3) // 4) * 16
+                    if foff + bc_sz > len(fraw):
+                        break
+                    # decode_bc6 outputs BGRA8 -> swizzle to RGBA8 for Unity TextureFormat.RGBA32 (4)
+                    bgra = np.frombuffer(
+                        texture2ddecoder.decode_bc6(fraw[foff : foff + bc_sz], mw, mh),
+                        dtype=np.uint8,
+                    ).reshape(mh, mw, 4)
+                    rgba = bgra[:, :, [2, 1, 0, 3]].copy()
+                    rgba[:, :, 3] = 255
+                    b = rgba.tobytes()
+                    out_bytes.extend(b)
+                    dst_this += len(b)
+                    foff += bc_sz
+                    mw = max(1, mw // 2)
+                    mh = max(1, mh // 2)
+                if fi == 0:
+                    face_dst_sz = dst_this
+            if face_dst_sz <= 0:
+                continue
+            tree["m_TextureFormat"] = 4  # RGBA32 (universally supported on Mali-G31/G52)
+            tree["m_CompleteImageSize"] = face_dst_sz
+            tree["image data"] = bytes(out_bytes)
+            tree["m_StreamData"] = {"offset": 0, "size": 0, "path": ""}
+            obj.save_typetree(tree)
+            changed = True
+            converted += 1
+            print(f"[optimize_assets] {fname}:{obj.path_id} Cubemap '{tree.get('m_Name')}': BC6H(24) -> inline RGBA32(4) {w}x{h}x{n_faces} ({n_mips} mips, {len(out_bytes)} B)")
+        if changed:
+            tmp = fpath + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(env.file.save())
+            os.replace(tmp, fpath)
+    return converted
+
+
 def optimize_forward_mobile(data_dir: str) -> None:
     """Switch cameras to Forward, swap Standard LOD-150 first, disable HBAO boot MonoBehaviours, cap SkinnedMeshRenderer bones to 2."""
     files = sorted(
@@ -397,13 +491,51 @@ def optimize_forward_mobile(data_dir: str) -> None:
     fwd_cams = 0
     disabled_hbao = 0
     capped_smr = 0
+    capped_mesh_ps = 0
+    fixed_zero_denoms = 0
+    fixed_stencil_queues = 0
+    water_alt_refl = 0
+    prefab_vlights = 0
+    zero_denom_mat_floats = ("_HeightMax", "_ZMax", "_GradientPosition1", "_SecondaryFoamIntensity")
+    forward_stencil_queues = {
+        "InsideDoor_Mask": 2450,
+        "Stencil_Stencil Mask": 2450,
+        "InsideDoor_Mask Reverse": 2451,
+        "ShortcutDoor_GREY": 2460,
+        "ShortcutDoorMetal_GREY": 2460,
+        "BullKnockerMatte": 2460,
+        "BullKnockerShiny": 2460,
+    }
+    water_alt_refl_fixes = {
+        "SwampWaterSolid_Inside": ((0.27, 0.28, 0.16, 1.0), (0.05, 0.05, 0.07, 1.0)),
+        "ForestWaterSolid": ((0.27, 0.31, 0.24, 1.0), (0.05, 0.05, 0.07, 1.0)),
+        "SwampWaterSolid": ((0.27, 0.31, 0.24, 1.0), (0.05, 0.05, 0.07, 1.0)),
+        "SwampWaterSolid_graveyard_caves": ((0.20, 0.24, 0.18, 1.0), (0.05, 0.05, 0.07, 1.0)),
+        "GrandmaWaterSolid 3": ((0.25, 0.28, 0.25, 1.0), (0.06, 0.07, 0.08, 1.0)),
+    }
 
     for fname, env in envs:
         changed = False
         is_level = fname.startswith("level")
+        mesh_ps_gos: set[int] = set()
+        for obj in env.objects:
+            if obj.type.name == "ParticleSystemRenderer":
+                ptree = obj.read_typetree()
+                if ptree.get("m_RenderMode") == 4:
+                    mesh_ps_gos.add(ptree["m_GameObject"]["m_PathID"])
         for obj in env.objects:
             tname = obj.type.name
-            if tname == "Shader":
+            if tname == "ParticleSystem":
+                tree = obj.read_typetree()
+                gid = tree.get("m_GameObject", {}).get("m_PathID", 0)
+                if gid in mesh_ps_gos:
+                    im = tree.get("InitialModule")
+                    if isinstance(im, dict) and im.get("maxNumParticles", 0) > 24:
+                        im["maxNumParticles"] = 24
+                        obj.save_typetree(tree)
+                        capped_mesh_ps += 1
+                        changed = True
+            elif tname == "Shader":
                 tree = obj.read_typetree()
                 pf = tree.get("m_ParsedForm", {})
                 nm = pf.get("m_Name", "")
@@ -447,6 +579,68 @@ def optimize_forward_mobile(data_dir: str) -> None:
                     obj.save_typetree(tree)
                     capped_smr += 1
                     changed = True
+            elif tname == "Material":
+                tree = obj.read_typetree()
+                mname = tree.get("m_Name", "")
+                floats = tree.get("m_SavedProperties", {}).get("m_Floats")
+                mmod = False
+                if mname in forward_stencil_queues:
+                    want_rq = forward_stencil_queues[mname]
+                    old_rq = int(tree.get("m_CustomRenderQueue", -1))
+                    if old_rq != want_rq:
+                        tree["m_CustomRenderQueue"] = want_rq
+                        mmod = True
+                        fixed_stencil_queues += 1
+                        print(f"[optimize_assets] {fname}: '{mname}' renderQueue {old_rq} -> {want_rq}")
+                if isinstance(floats, list):
+                    for idx, entry in enumerate(floats):
+                        if len(entry) >= 2 and entry[0] in zero_denom_mat_floats and entry[1] == 0.0:
+                            floats[idx] = (entry[0], 0.001)
+                            mmod = True
+                            fixed_zero_denoms += 1
+                elif isinstance(floats, dict):
+                    for k in zero_denom_mat_floats:
+                        if floats.get(k) == 0.0:
+                            floats[k] = 0.001
+                            mmod = True
+                            fixed_zero_denoms += 1
+                if mname in water_alt_refl_fixes:
+                    day_rgba, night_rgba = water_alt_refl_fixes[mname]
+                    colors = tree.get("m_SavedProperties", {}).get("m_Colors")
+                    w_fixed = False
+                    def _is_black(c):
+                        return isinstance(c, dict) and c.get("r", 0.0) <= 0.001 and c.get("g", 0.0) <= 0.001 and c.get("b", 0.0) <= 0.001
+                    def _mk_col(rgba):
+                        return {"r": rgba[0], "g": rgba[1], "b": rgba[2], "a": rgba[3]}
+                    if isinstance(colors, list):
+                        for idx, entry in enumerate(colors):
+                            if len(entry) >= 2 and entry[0] == "_AltReflectionColor" and _is_black(entry[1]):
+                                colors[idx] = (entry[0], _mk_col(day_rgba))
+                                w_fixed = True
+                            elif len(entry) >= 2 and entry[0] == "_AltReflectionColorNight" and _is_black(entry[1]):
+                                colors[idx] = (entry[0], _mk_col(night_rgba))
+                                w_fixed = True
+                    elif isinstance(colors, dict):
+                        if "_AltReflectionColor" in colors and _is_black(colors["_AltReflectionColor"]):
+                            colors["_AltReflectionColor"] = _mk_col(day_rgba)
+                            w_fixed = True
+                        if "_AltReflectionColorNight" in colors and _is_black(colors["_AltReflectionColorNight"]):
+                            colors["_AltReflectionColorNight"] = _mk_col(night_rgba)
+                            w_fixed = True
+                    if w_fixed:
+                        mmod = True
+                        water_alt_refl += 1
+                        print(f"[optimize_assets] {fname}: '{mname}' _AltReflectionColor -> {day_rgba[:3]} (night {night_rgba[:3]})")
+                if mmod:
+                    obj.save_typetree(tree)
+                    changed = True
+            elif fname in ("sharedassets9.assets", "sharedassets13.assets") and tname == "Light":
+                tree = obj.read_typetree()
+                if tree.get("m_Type") == 2 and tree.get("m_Range", 0.0) <= 16.0 and tree.get("m_RenderMode", 0) == 0:
+                    tree["m_RenderMode"] = 2
+                    obj.save_typetree(tree)
+                    prefab_vlights += 1
+                    changed = True
 
         if changed:
             fpath = os.path.join(data_dir, fname)
@@ -455,10 +649,15 @@ def optimize_forward_mobile(data_dir: str) -> None:
                 f.write(env.file.save())
             os.replace(tmp, fpath)
 
+    bc6_converted = convert_bc6h_cubemaps(data_dir)
     print(
         f"[optimize_assets] --forward-mobile total: "
         f"shaders_lod150={swapped_shaders}, forward_cams={fwd_cams}, "
-        f"hbao_disabled={disabled_hbao}, smr_bone2={capped_smr}"
+        f"hbao_disabled={disabled_hbao}, smr_bone2={capped_smr}, "
+        f"mesh_ps_capped={capped_mesh_ps}, "
+        f"zero_denom_mats={fixed_zero_denoms}, bc6_cubemaps={bc6_converted}, "
+        f"stencil_queues={fixed_stencil_queues}, water_alt_refl={water_alt_refl}, "
+        f"prefab_vlights={prefab_vlights}"
     )
 
 
@@ -474,6 +673,7 @@ def main() -> int:
     ap.add_argument("--scripting-json", action="store_true")
     ap.add_argument("--shrink-rt", action="store_true")
     ap.add_argument("--forward-mobile", action="store_true")
+    ap.add_argument("--no-gpu-skinning", action="store_true")
     args = ap.parse_args()
     data_dir = os.path.dirname(os.path.abspath(args.globalgamemanagers))
     patch_globalgamemanagers(
@@ -484,6 +684,7 @@ def main() -> int:
         args.quality,
         args.no_analytics,
         args.forward_mobile,
+        args.no_gpu_skinning,
     )
     if args.strip_readable:
         strip_readable_assets(data_dir)
